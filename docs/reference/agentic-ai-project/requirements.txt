@@ -1,0 +1,6 @@
+click
+openai
+pydantic
+python-dotenv
+rich
+tiktoken

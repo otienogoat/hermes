@@ -1,0 +1,19 @@
+# Normalize text to LF in the repository; working tree keeps whatever git checks out.
+* text=auto eol=lf
+
+# Reference binaries must stay byte-identical.
+*.zip binary
+*.pdf binary
+
+# PowerShell scripts must keep CRLF on Windows.
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+
+# Markdown and Python: LF everywhere.
+*.md text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.sql text eol=lf
+*.jsonl text eol=lf
