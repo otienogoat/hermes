@@ -3,8 +3,9 @@
 A local-first autonomous coding agent. One event-driven loop, tools declared as data, durable
 sessions, and surfaces that only render. Built in the spirit of Hermes, deliberately smaller.
 
-**Status: blueprint approved, M1 not started.** This repository currently contains documents, not
-a working agent.
+**Status: M1 complete — offline event pipeline.** Config, the typed event model, the agent loop, the
+three tools, and the CLI all run today over a fake transport, so the event model can be reviewed
+before any network code exists. The OpenRouter transport is the next milestone.
 
 ## Read these first
 
@@ -38,14 +39,26 @@ hermes/
 └── tests/                     # unit / integration / e2e / snapshots; `live` is opt-in
 ```
 
-Only `src/hermes/__init__.py` exists today. Every other path above is specified in
-`docs/PLAN.md` §2 and created by the milestone that needs it.
+Everything except `memory/` and the network transports exists; those are created by the milestone
+that needs them (see `docs/PLAN.md` §2 and §12).
 
-## Target for M1
+## What runs today
 
-`hermes chat "hi"` streams from `cohere/north-mini-code:free` through OpenRouter, with three tools
-(`read_file`, `todo_list`, `clarify`), one surface (CLI), a working Windows terminal backend, and a
-single opt-in live test. Model name lives only in `config.yaml`.
+```powershell
+hermes init --path config.yaml   # write the documented config interface
+hermes doctor                    # config, profile, tools, sandbox, platform — no model call
+hermes chat --profile fake -m "hello"
+```
+
+`chat --profile fake` streams `session.started` … `session.ended` through the real loop with the real
+tools; only the model is scripted. `--message` runs one turn and exits, without it the CLI is a REPL.
+`doctor` exits non-zero when a check fails, which is what CI should call.
+
+## Next
+
+`llm/openai_chat.py` and `llm/openrouter.py` behind the same `Transport` ABC, then one `-m live`
+test against `cohere/north-mini-code:free`. The Windows terminal backend (`tools/terminal/`) follows
+immediately after: it is the tool most likely to be wrong on this machine.
 
 ## Development
 
