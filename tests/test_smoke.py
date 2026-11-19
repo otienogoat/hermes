@@ -1,5 +1,7 @@
+from importlib.metadata import version
+
 import hermes
 
 
-def test_version() -> None:
-    assert hermes.__version__ == "0.0.1"
+def test_version_matches_package_metadata() -> None:
+    assert hermes.__version__ == version("hermes")

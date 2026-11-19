@@ -1,0 +1,139 @@
+"""Loop harness shared by unit and integration tests.
+
+Everything is injected: fake clock, fake transport, in-memory stores, a temporary project root.
+No test touches the network, the real clock, or the user's home directory.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from hermes.agent.approval import ApprovalPolicy
+from hermes.agent.loop import AgentLoop, ApprovalHandler, ClarifyHandler
+from hermes.agent.stop import Budget
+from hermes.config.defaults import default_config
+from hermes.config.models import Config, LLMProfile
+from hermes.context.manager import ContextManager
+from hermes.context.prompt import SystemPromptBuilder
+from hermes.core.clock import FakeClock
+from hermes.core.events import AgentEvent
+from hermes.core.logging import NullLogger
+from hermes.core.result import Err, Ok, Result
+from hermes.llm.fake import FakeTransport, TurnScript
+from hermes.llm.retry import RetryPolicy
+from hermes.llm.tokens import HeuristicCounter
+from hermes.session.store import InMemoryEventLog, InMemorySessionStore
+from hermes.tools.catalog import FakeProbe, ToolCatalog
+from hermes.tools.resolver import ToolsetResolver
+from hermes.tools.sandbox import RootedPathPolicy
+from hermes.tools.spec import SchemaDetail
+
+
+def expect_ok(result: Result[object, object]) -> object:
+    assert isinstance(result, Ok), f"expected Ok, got {result!r}"
+    return result.value
+
+
+def expect_err(result: Result[object, object]) -> object:
+    assert isinstance(result, Err), f"expected Err, got {result!r}"
+    return result.error
+
+
+def discover(probe: FakeProbe | None = None) -> ToolCatalog:
+    catalog = expect_ok(ToolCatalog.discover(probe or FakeProbe()))
+    assert isinstance(catalog, ToolCatalog)
+    return catalog
+
+
+@dataclass
+class Harness:
+    loop: AgentLoop
+    transport: FakeTransport
+    sessions: InMemorySessionStore
+    events: InMemoryEventLog
+    clock: FakeClock
+    config: Config
+    profile: LLMProfile
+    catalog: ToolCatalog
+    root: Path
+
+    async def run(self, session_id: str = "ses_test") -> list[AgentEvent]:
+        return [event async for event in self.loop.run(session_id)]
+
+    async def send(self, text: str, session_id: str = "ses_test") -> list[AgentEvent]:
+        await self.loop.send(session_id, text)
+        return await self.run(session_id)
+
+    @staticmethod
+    def kinds(events: Sequence[AgentEvent]) -> list[str]:
+        return [event.type.value for event in events]
+
+
+def build_harness(
+    root: Path,
+    script: Sequence[TurnScript],
+    *,
+    config: Config | None = None,
+    profile: LLMProfile | None = None,
+    approval: ApprovalPolicy | None = None,
+    budget: Budget | None = None,
+    approval_handler: ApprovalHandler | None = None,
+    clarify_handler: ClarifyHandler | None = None,
+    default_text: str = "",
+    detail: SchemaDetail = "summary",
+    probe: FakeProbe | None = None,
+) -> Harness:
+    cfg = config or default_config()
+    chosen = profile or cfg.profile("fake")
+    catalog = discover(probe)
+    counter = HeuristicCounter()
+    resolver = ToolsetResolver(catalog, counter, detail=detail)
+    clock = FakeClock()
+    context = ContextManager(
+        catalog=catalog,
+        resolver=resolver,
+        counter=counter,
+        prompt=SystemPromptBuilder(),
+        profile=chosen,
+        context_window=chosen.context_window,
+        cwd=root,
+        config=cfg.agent,
+        clock=clock,
+        shell="powershell",
+    )
+    sessions = InMemorySessionStore()
+    events = InMemoryEventLog(clock=clock)
+    transport = FakeTransport(script, default_text=default_text)
+    loop = AgentLoop(
+        transport=transport,
+        profile=chosen,
+        catalog=catalog,
+        context=context,
+        sessions=sessions,
+        events=events,
+        approval=approval or ApprovalPolicy(default="deny"),
+        budget=budget or Budget.from_config(cfg.agent),
+        clock=clock,
+        logger=NullLogger(),
+        config=cfg.agent,
+        tool_config=cfg.tools,
+        sandbox=RootedPathPolicy(root),
+        retry_policy=RetryPolicy(max_attempts=2, base_delay_s=0.0, jitter=0.0),
+        context_window=chosen.context_window,
+        config_hash="test",
+        approval_handler=approval_handler,
+        clarify_handler=clarify_handler,
+    )
+    return Harness(
+        loop=loop,
+        transport=transport,
+        sessions=sessions,
+        events=events,
+        clock=clock,
+        config=cfg,
+        profile=chosen,
+        catalog=catalog,
+        root=root,
+    )

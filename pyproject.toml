@@ -4,18 +4,33 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hermes"
-version = "0.0.1"
-description = "Hermes - TODO: description"
+version = "0.1.0"
+description = "A local-first autonomous coding agent: one event-driven loop, tools as data, durable sessions."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-dependencies = []
+dependencies = [
+    "pydantic>=2.7,<3",
+    "click>=8.1,<9",
+    "rich>=13.7,<15",
+    "openai>=1.40,<3",
+    "python-dotenv>=1.0,<2",
+    "pyyaml>=6.0,<7",
+]
 
 [project.optional-dependencies]
+tokens = ["tiktoken>=0.7,<1"]
 dev = [
     "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "pytest-timeout>=2.3",
+    "mypy>=1.11",
     "ruff>=0.6",
+    "types-pyyaml>=6.0",
 ]
+
+[project.scripts]
+hermes = "hermes.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/hermes"]
@@ -23,6 +38,40 @@ packages = ["src/hermes"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ANN", "ASYNC", "C4", "RET", "TID"]
+ignore = [
+    "ANN401",   # allowed only with a reason comment, reviewed by hand
+    "RET504",   # intermediate variable often clarifies a guard clause
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN", "S101"]
+"src/hermes/surfaces/cli/*.py" = ["T201"]   # print() is allowed only here, and unused
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src/hermes"]
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+disallow_any_generics = true
+
+[[tool.mypy.overrides]]
+module = ["tiktoken.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+markers = [
+    "live: hits a real provider; needs an API key; excluded from CI",
+    "slow: takes more than 5 seconds or spawns many processes",
+    "windows: Windows-only behaviour",
+    "flaky: known timing tolerance, rerun once",
+]
+filterwarnings = ["error"]

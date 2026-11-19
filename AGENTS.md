@@ -223,6 +223,7 @@ CLI.
 | Schemas / config | `pydantic` v2 |
 | LLM transport | `openai` SDK, `max_retries=0` |
 | Env loading | `python-dotenv` (`.env` read only in `config/`) |
+| Config format | `pyyaml` — `config.yaml` is the documented interface, so a YAML parser is required |
 | Token counting | `tiktoken` optional; heuristic default |
 | HTTP server (M6) | `starlette` + `uvicorn` |
 | Tests | `pytest`, `pytest-asyncio`, `pytest-timeout` |

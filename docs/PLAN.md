@@ -470,7 +470,9 @@ class ToolCallReady:
     parse_error: str | None           # non-None => arguments == {} and tool fails fast
     type: ClassVar[EventType] = EventType.TOOL_CALL_READY
     @classmethod
-    def create(cls, *, call_id: str, name: str, raw_arguments: str) -> "ToolCallReady": ...
+    def create(cls, *, call_id: str, name: str, raw_arguments: str,
+               parse_error: str | None = None,
+               arguments: Mapping[str, object] | None = None) -> "ToolCallReady": ...
 
 @dataclass(frozen=True, slots=True)
 class ToolStarted:
@@ -1025,16 +1027,23 @@ class LoopPhase(StrEnum):
 |---|---|---|
 | IDLE | BUILDING | `run()` called or `USER_MESSAGE` received |
 | BUILDING | STREAMING | context fits, request built |
+| BUILDING | FINISHED | budget already exhausted, or the session was interrupted before the first turn |
 | BUILDING | FAILED | context overflow with `action=refuse`, or profile invalid |
 | STREAMING | TOOL_PENDING | `finish_reason=tool_calls` and ≥1 call parsed |
 | STREAMING | FINISHED | `finish_reason=stop` and no calls |
 | STREAMING | FAILED | terminal transport error, budget trip |
 | STREAMING | ABORTED | cancellation |
 | TOOL_PENDING | TOOL_RUNNING | approval resolved (approved, or policy `auto`) |
+| TOOL_PENDING | BUILDING | every call denied: the denial messages must go back to the model |
 | TOOL_PENDING | FINISHED | all calls denied and no text to continue from |
 | TOOL_RUNNING | BUILDING | ≥1 tool terminal event, iterations remain |
 | TOOL_RUNNING | FAILED | iteration budget exhausted after a tool turn |
 | any | ABORTED | `CancelledError` / interrupt |
+
+`BUILDING → FINISHED` and `TOOL_PENDING → BUILDING` are the two edges the M1 implementation added to
+the first draft of this table; both are required by a denied tool that still needs a model turn, and
+by a budget check that runs before anything is streamed.
+
 
 Transitions are a table, not `if` chains: `ALLOWED: dict[LoopPhase, frozenset[LoopPhase]]` and a
 `_transition(next)` that raises `IllegalTransition` (a programmer-error exception, not an event) on
@@ -1775,11 +1784,27 @@ the project without weakening writes.
 @dataclass(frozen=True, slots=True)
 class ToolResult:
     ok: bool
-    content: str                   # model-visible
+    content: str                    # model-visible
     truncated: bool = False
-    artifacts: tuple[Path, ...] = ()
+    artifacts: tuple[str, ...] = ()
     metadata: Mapping[str, str] = field(default_factory=dict)   # never model-visible
+    failure: ToolFailure | None = None
+
+    @classmethod
+    def success(cls, content: str, *, truncated: bool = False,
+                artifacts: tuple[str, ...] = (),
+                metadata: Mapping[str, str] | None = None) -> ToolResult: ...
+
+    @classmethod
+    def failed(cls, failure: ToolFailure) -> ToolResult: ...
 ```
+
+`failure` is the one field added beyond the first draft of this section. Without it, a tool that fails
+for a normal reason (missing file, denied path) would have to raise, and the loop would need a
+`try/except` around every `run()` to satisfy invariant E3 ("exactly one terminal event per call").
+With it, `Tool.run` returns an `ok=False` result carrying a typed `ToolFailure`, and the loop's single
+exit point converts that into `TOOL_FAILED` — no exception crosses the tool boundary, and the
+`content` is already the rendered, model-visible explanation.
 
 `content` is **rendered text**, not a dict. The reference project returns `str(result)` from dicts,
 which produces Python reprs in the transcript and teaches the model to read Python syntax. Each
