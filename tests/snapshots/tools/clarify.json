@@ -1,0 +1,31 @@
+{
+  "function": {
+    "description": "Use sparingly: only when two reasonable interpretations lead to materially different work. Prefer a sensible default plus a note in the final answer.",
+    "name": "clarify",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "description": "Optional short answers offered to the user.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 6,
+          "type": "array"
+        },
+        "question": {
+          "description": "The question to ask.",
+          "maxLength": 1000,
+          "minLength": 3,
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

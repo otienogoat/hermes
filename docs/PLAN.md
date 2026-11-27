@@ -138,35 +138,45 @@ L0  core/ ............................ events, results, errors, clock, ids, logg
 |---|---|---|---|
 | L0 | `core/` | stdlib, `pydantic` | anything in `hermes.*` except `core.*` |
 | L1 | `config/` | `core`, `pydantic`, `dotenv` | `llm`, `tools`, `agent`, `surfaces` |
-| L2 | `llm/` | `core`, `config`, `openai` (in transports only) | `agent`, `tools`, `surfaces` |
+| L2 | `llm/` | `core`, `config`, `openai` (in transports only) | `agent`, `tools`, `context`, `session`, `memory`, `surfaces` |
 | L2 | `tools/` | `core`, `config` | `agent`, `llm` (specs are plain data), `surfaces` |
-| L2 | `context/` | `core`, `config` | `agent`, `tools`, `surfaces` |
+| L2 | `context/` | `core`, `config` | `agent`, `llm`, `tools`, `session`, `memory`, `surfaces` |
 | L2 | `memory/` | `core`, `config` | `agent`, `llm`, `surfaces` |
 | L2 | `session/` | `core`, `config` | `agent`, `llm`, `tools`, `surfaces` |
 | L3 | `agent/` | L0–L2 | `surfaces` |
 | L4 | `surfaces/` | `agent`, `core`, `config` | `tools.builtin` (no direct tool imports) |
 | L5 | `main.py` | everything | — |
 
-Two deliberate choices:
+Three deliberate choices:
 
 - **`tools/` does not import `llm/`.** A tool spec is data (JSON Schema), not a provider type. This
   is what lets the same tool serve a local model with no native tool calling (§A0.5).
 - **`agent/` is the only place that knows both `llm/` and `tools/`.** Orchestration is not a
   library concern, so it is not importable from the libraries.
+- **`context/` does not import `tools/`.** Tool selection is orchestration, so `AgentLoop` calls
+  `ToolsetResolver` and passes the resulting `Sequence[ToolSchema]` into `ContextManager.build()`.
+  The manager assembles a prompt from what it is given and never reads the catalog (§5.4).
+
+The shared vocabulary is `core/messages.py`, not `llm/types.py`. `Message`, `ContentBlock` and
+`ToolSchema` are what `context/` assembles and what `session/` persists, so putting them in `llm/`
+would force two sideways imports that this table forbids. `llm/types.py` holds only the request and
+stream types — `ChatRequest`, `StreamEvent`, `StreamKind`, `UsageStats` — and imports the rest from
+`core`, which is downward. The same reasoning moves `TokenCounter` into `core/tokens.py`: `context/`
+depends on the counting *interface*, while the concrete counters (and the optional `tiktoken`
+dependency) stay in `llm/tokens.py` and arrive through the composition root.
 
 ### 1.2 Enforcement
 
 ```python
-# tests/unit/test_layer_imports.py
-LAYER_OF: dict[str, int]
-ALLOWED: dict[int, set[int]]
-
-def test_import_graph_is_acyclic() -> None: ...
+# tests/unit/test_layers.py
 def test_no_upward_imports() -> None: ...
-def test_llm_package_does_not_import_agent() -> None: ...
+def test_no_layer_below_llm_imports_llm() -> None: ...   # config, tools, context, session
+def test_context_does_not_import_tools() -> None: ...
+def test_surfaces_do_not_import_business_layers() -> None: ...
+def test_core_imports_nothing_above_it() -> None: ...
 ```
 
-The test parses `ast.Import` / `ast.ImportFrom` over `src/hermes/**/*.py`. A violation names the
+The tests parse `ast.Import` / `ast.ImportFrom` over `src/hermes/**/*.py`. A violation names the
 file, the line, and the layer pair. No allowlist: if a layer edge is missing, the map changes in
 this document first.
 
@@ -219,6 +229,8 @@ hermes/
 │   │
 │   ├── core/
 │   │   ├── events.py              # AgentEvent envelope + payload dataclasses + EventType
+│   │   ├── messages.py            # Role, Message, ContentBlock + block variants, ToolSchema
+│   │   ├── tokens.py              # TokenCounter ABC (LRU cache in the base class)
 │   │   ├── result.py              # Result[T], Ok, Err
 │   │   ├── errors.py              # exception taxonomy (programmer error only)
 │   │   ├── ids.py                 # new_session_id(), new_event_id(), new_call_id()
@@ -231,7 +243,7 @@ hermes/
 │   │   └── defaults.py            # DEFAULT_CONFIG_YAML string, written by `hermes init`
 │   │
 │   ├── llm/
-│   │   ├── types.py               # ChatRequest, Message, ContentBlock, ToolSchema
+│   │   ├── types.py               # ChatRequest, StreamEvent, StreamKind, UsageStats
 │   │   ├── transport.py           # Transport ABC + TransportCapabilities
 │   │   ├── openai_chat.py         # OpenAIChatTransport (streaming, tool calls)
 │   │   ├── openrouter.py          # OpenRouterTransport(OpenAIChatTransport)
@@ -240,10 +252,10 @@ hermes/
 │   │   ├── errors.py              # TransportError and friends
 │   │   ├── parse.py               # StreamAccumulator -> StreamEvent
 │   │   ├── limits.py              # budget arithmetic (context, output, schema)
-│   │   └── tokens.py              # TokenCounter ABC + Heuristic/Tiktoken/HF counters
+│   │   └── tokens.py              # Heuristic/Tiktoken/HF counters (implement core ABC)
 │   │
 │   ├── tools/
-│   │   ├── spec.py                # ToolSpec, ToolRequires, ToolResult
+│   │   ├── spec.py                # ToolSpec, ToolRequires, ToolOutput, ToolFailure
 │   │   ├── base.py                # Tool ABC (class attrs, resolve_path, run)
 │   │   ├── catalog.py             # ToolCatalog: discover + validate + select
 │   │   ├── resolver.py            # ToolsetResolver: profile x budget -> names
@@ -269,8 +281,7 @@ hermes/
 │   │       └── docker.py          # M5, capability-gated
 │   │
 │   ├── context/
-│   │   ├── manager.py             # ContextManager: build(), observe_usage()
-│   │   ├── tokens.py              # budget types (re-exports llm.tokens)
+│   │   ├── manager.py             # ContextManager.build(messages, tools) -> ContextBuild
 │   │   └── compact.py             # M4: fork-child compaction strategy
 │   │
 │   ├── memory/
@@ -282,20 +293,18 @@ hermes/
 │   │   ├── state.py               # SessionState (dataclass with real fields)
 │   │   ├── store.py               # SessionStore protocol
 │   │   ├── sqlite.py              # SqliteSessionStore (messages, events, FTS)
-│   │   └── schema.sql             # DDL (§8.4)
+│   │   └── schema.sql             # DDL (§3.6)
 │   │
 │   ├── agent/
 │   │   ├── loop.py                # AgentLoop.run() -> AsyncIterator[AgentEvent]
-│   │   ├── state.py               # LoopPhase enum + transitions
+│   │   ├── turn_state.py          # LoopPhase enum + transitions
 │   │   ├── stop.py                # StopReason + should_stop()
 │   │   └── approval.py            # ApprovalPolicy + ApprovalOutcome
 │   │
 │   ├── surfaces/
 │   │   ├── base.py                # Surface ABC + InboundEvent
 │   │   └── cli/
-│   │       ├── surface.py         # CliSurface
-│   │       ├── render.py          # event -> rich renderable
-│   │       └── commands.py        # click group helper
+│   │       └── surface.py         # CliSurface (renders events; no separate render module)
 │   │
 │   └── extensions/                # M6+: plugins, entry points, allowlist loader
 │       ├── loader.py
@@ -305,8 +314,11 @@ hermes/
     ├── integration/
     ├── e2e/
     ├── snapshots/
-    │   ├── prompts/
-    │   └── events/
+    │   ├── prompts/          # one per profile: rendered tiers + token estimates
+    │   ├── tools/            # one per tool: the JSON Schema the model sees
+    │   ├── events/           # one per scenario: normalised event sequence (JSONL)
+    │   └── shell_invocation.json  # argv + wrapper invariants
+    ├── snapshot_support.py    # read/write helper keyed on --snapshot-update
     └── conftest.py
 ```
 
@@ -577,7 +589,7 @@ is a closed set with a `terminal: ClassVar[bool]` where relevant.
 | E1 | `seq` is gap-free and strictly increasing per session | `EventLog.append()` holds the only counter | `test_event_seq_is_gap_free` |
 | E2 | `TEXT_DELTA.index` is contiguous from 0 within a turn | `StreamAccumulator` | `test_text_delta_indices_contiguous` |
 | E3 | `TOOL_CALL_READY` precedes `TOOL_STARTED` for the same `call_id` | `AgentLoop` ordering | `test_tool_ordering` |
-| E4 | Every `TOOL_CALL_READY` produces exactly one of `TOOL_RESULT`/`TOOL_FAILED`/`TOOL_DENIED` | `AgentLoop._execute_tool` (single exit) | `test_every_call_terminates` |
+| E4 | Every `TOOL_CALL_READY` produces exactly one of `TOOL_RESULT`/`TOOL_FAILED`/`TOOL_DENIED` | `AgentLoop._execute` (single exit) | `test_every_call_terminates` |
 | E5 | Payload is the class registered for `type` | `AgentEvent.from_json` | `test_payload_type_registry_complete` |
 | E6 | `to_json` → `from_json` is identity on all fields | round-trip | `test_event_roundtrip` |
 | E7 | No payload contains a secret: keys matching `api_key|token|secret|password` are redacted in `arguments_preview` | `redact()` in `core/logging.py` | `test_previews_are_redacted` |
@@ -596,9 +608,17 @@ class EventLog(Protocol):
     async def last_seq(self, session_id: str) -> int: ...
 ```
 
-- One JSONL line per event in `events` table (TEXT column) plus the envelope columns for indexing.
-- `append` is the only writer; it assigns `seq` inside a transaction, so two concurrent appends
-  cannot collide.
+- One row per event in `events`: the full `event_json`, plus `type` and `ts` columns for indexing.
+- `append` is the only writer. It re-reads `MAX(seq)` inside the transaction and rejects a sequence
+  that is not gap-free, so two concurrent appends cannot silently reorder or duplicate an event; the
+  loser gets a `ValueError` instead of a corrupt log. `next_seq()` is the caller's hint, not a
+  reservation.
+- `SqliteSessionStore` implements `SessionStore`, `EventLog`, and `ReceiptStore` in one class because
+  they share a connection and a transaction boundary. `sqlite3` is synchronous, so every statement
+  runs in `asyncio.to_thread` behind one lock; `start()`/`close()` are idempotent.
+- Process receipts (one row per `process_manage` start) are pruned on every write to 64 rows, 7
+  days, and 200 KB of total output. The newest row survives even when it alone exceeds the byte
+  bound.
 - Replay (`hermes replay <session>`) feeds `read()` back into a `Surface` and must produce the same
   rendered output as the live run — asserted by a snapshot test on a recorded session.
 
@@ -608,13 +628,16 @@ class EventLog(Protocol):
 
 ### 4.1 Provider-neutral types
 
-Everything in this section is dataclass/pydantic in `llm/types.py`. No provider object crosses the
+Two modules, split by who needs them. `core/messages.py` holds the conversation vocabulary —
+`Role`, `ContentBlock` and its three block variants, `Message`, `ToolSchema` — because `context/`
+assembles messages and `session/` persists them, and neither may import `llm/` (§1.1). `llm/types.py`
+holds the request and stream types that only a transport consumes. No provider object crosses the
 transport boundary. The reference project leaks `openai.types.chat.ChatCompletionChunk` into its
 agent (bug: hard-coded model + provider coupling); this layer prevents that by having a single
 conversion point per transport.
 
 ```python
-# llm/types.py
+# core/messages.py
 class Role(StrEnum):
     SYSTEM = "system"
     USER = "user"
@@ -669,14 +692,17 @@ A message is a **list of blocks**, not `content: str | None` + `tool_calls: list
 what makes tool-call pairing impossible to lose during compaction (§10) and what makes replay exact.
 
 ```python
-# llm/types.py
+# core/messages.py
 @dataclass(frozen=True, slots=True)
 class ToolSchema:
     name: str
     description: str
     parameters: Mapping[str, object]   # JSON Schema, generated from ToolSpec
     strict: bool = True
+```
 
+```python
+# llm/types.py
 @dataclass(frozen=True, slots=True)
 class ChatRequest:
     model: str
@@ -754,7 +780,7 @@ class StreamEvent:
     call_id: str | None = None
     name: str | None = None
     args_fragment: str = ""
-    usage: Usage | None = None
+    usage: UsageStats | None = None
     finish_reason: FinishReason | None = None
     error: TransportError | None = None
 ```
@@ -834,6 +860,8 @@ async def retry_stream(transport: Transport, request: ChatRequest, *,
 
 Rules, each with a test:
 
+| Rule | Statement | Test |
+|---|---|---|
 | R1 | Retry allowed only if `yielded == 0` | `test_no_retry_after_first_token` |
 | R2 | `429`, `500`, `502`, `503`, `504`, `timeout`, `connection_reset` are retryable | `test_retryable_codes` |
 | R3 | `400`, `401`, `403`, `404`, `422`, `context_overflow` are terminal | `test_terminal_codes` |
@@ -869,7 +897,7 @@ class ProtocolError(TransportError):        code = "protocol"     # malformed SS
 ```
 
 (`TimeoutError_` / `ConnectionError_` avoid shadowing builtins; the trailing underscore is the
-documented convention for this package and appears in `AGENTS.md`.)
+documented convention for this package and is Rule 13 in `AGENTS.md`.)
 
 Two rules:
 
@@ -898,14 +926,18 @@ cheapest way to make "context window" mean something usable.
 ### 4.8 Token accounting
 
 ```python
-# llm/tokens.py
+# core/tokens.py
 class TokenCounter(ABC):
+    """Provider-neutral counting interface. Lives in `core` so `context/` need not import `llm/`."""
     name: ClassVar[str]
     @abstractmethod
     def count(self, text: str) -> int: ...
     def count_messages(self, messages: Sequence[Message]) -> int: ...
     def count_tools(self, tools: Sequence[ToolSchema]) -> int: ...
+```
 
+```python
+# llm/tokens.py
 class HeuristicCounter(TokenCounter):
     """chars / ratio, ratio calibrated per tokenizer family. Deterministic, no deps."""
     def __init__(self, *, chars_per_token: float = 3.6) -> None: ...
@@ -917,7 +949,12 @@ class HFTokenizerCounter(TokenCounter):
     """transformers AutoTokenizer, local files only. Optional, M4+."""
 ```
 
-Caching is mandatory and lives in the base class, not in the implementations:
+The concrete classes live in `llm/` because they depend on tokenizer families, and `tiktoken` is an
+optional transport-side dependency. `build_counter(profile.tokenizer)` is called by `main.py` and the
+instance is injected into `ContextManager`, `ToolsetResolver`, and `AgentLoop` — `context/` never
+imports `llm/`.
+
+Caching is mandatory and lives in the base class (in `core/tokens.py`), not in the implementations:
 
 ```python
 class TokenCounter(ABC):
@@ -928,8 +965,9 @@ class TokenCounter(ABC):
 ```
 
 The reference project recomputes `tiktoken.encode()` on the full prompt for every turn
-(`context/tokens.py`), which is O(turns × prompt) work and the single hottest path in a long
-session. The cache is LRU-bounded and keyed by hashable text, so compaction and replay are cheap.
+(`context/manager.py` calling `utils/text.py:count_tokens`), which is O(turns × prompt) work and the
+single hottest path in a long session. The cache is LRU-bounded and keyed by hashable text, so
+compaction and replay are cheap.
 
 **Selection is driven by `capabilities.tokenizer`**, never by guesswork: `"cl100k_base"` →
 `TiktokenCounter`, `"cohere"` → `HeuristicCounter(chars_per_token=3.6)` calibrated once, anything
@@ -1011,7 +1049,7 @@ turn requests no tools (natural completion), or a budget trips, or the user inte
 ### 5.2 State machine
 
 ```python
-# agent/state.py
+# agent/turn_state.py
 class LoopPhase(StrEnum):
     IDLE = "idle"
     BUILDING = "building"          # assembling messages + tools
@@ -1086,10 +1124,10 @@ tool-call JSON. Both are stop reasons here, with distinct user-facing messages.
 # agent/loop.py
 class AgentLoop:
     def __init__(self, *, transport: Transport, catalog: ToolCatalog,
-                 context: ContextManager, sessions: SessionStore,
-                 memory: MemoryStore | None, approval: ApprovalPolicy,
-                 budget: Budget, clock: Clock, logger: Logger,
-                 config: AgentConfig) -> None: ...
+                 context: ContextManager, resolver: ToolsetResolver,
+                 sessions: SessionStore, memory: MemoryStore | None,
+                 approval: ApprovalPolicy, budget: Budget, clock: Clock,
+                 logger: Logger, config: AgentConfig) -> None: ...
 
     async def run(self, session_id: str) -> AsyncIterator[AgentEvent]:
         """Yield events for one session until a StopReason is reached.
@@ -1098,7 +1136,7 @@ class AgentLoop:
         Raises only IllegalTransition / assertion-level programmer errors.
         """
 
-    async def send(self, session_id: str, message: Message) -> None:
+    async def send(self, session_id: str, text: str) -> None:
         """Enqueue a user message (called by a surface; consumed by run())."""
 
     async def interrupt(self, session_id: str) -> None: ...
@@ -1107,7 +1145,10 @@ class AgentLoop:
 Per-turn sequence, in order, each bullet mapping to an event:
 
 1. **Budget check** → `should_stop`; if tripped, `SESSION_ENDED(reason)` and return.
-2. **Build context** → `ContextManager.build()` returns `(messages, tools, estimate)`. Emits
+2. **Resolve tools, then build context** → `ToolsetResolver.resolve()` returns the names;
+   `catalog.specs()` turns them into `Sequence[ToolSchema]`; `ContextManager.build(messages=…,
+   tools=…)` returns `(messages, tools, estimate)`. Tool resolution is orchestration, so it lives in
+   the loop — `context/` never imports `tools/` (§1.1). Emits
    `TURN_STARTED(iteration, message_count, tool_count, prompt_tokens_estimate)`.
 3. **Stream** → `retry_stream(transport, request, policy=…)`; map `StreamEvent` →
    `REASONING_DELTA` / `TEXT_DELTA`; accumulate via `StreamAccumulator`.
@@ -1128,7 +1169,14 @@ been fully emitted. Replay therefore never shows a tool result without the call 
 
 ```python
 # agent/loop.py
-async def _execute_tool(self, call: ToolCallReady, ctx: ToolContext) -> ToolOutcome:
+@dataclass(frozen=True, slots=True)
+class ToolExecution:
+    """What the single exit point returns: exactly one terminal event payload plus what to persist."""
+    payload: ToolResult | ToolFailed      # the event payload (core/events.py)
+    content: str                          # already truncated, already rendered
+    ok: bool
+
+async def _execute(self, call: ToolCallReady, ctx: ToolContext) -> ToolExecution:
     """Single exit point (invariant E4). Returns exactly one terminal outcome."""
 ```
 
@@ -1140,9 +1188,10 @@ The method is structured as guard clauses and one `try/finally`:
    and may correct itself. This is bounded by `max_iterations`, not by a special-case counter.
 3. Tool unavailable (missing binary, wrong platform) → `ToolFailed(UNAVAILABLE)` with the install
    hint from `ToolRequires`.
-4. `approval.resolve(call, spec)` → `denied` → `ToolDenied`; `timeout` → `ToolDenied`.
+4. `approval.resolve(name=call.name, kind=spec.approval)` → `denied` → `ToolDenied`; `timeout` →
+   `ToolDenied`.
 5. `await tool.run(tool_ctx, args)` inside `asyncio.timeout(spec.timeout_s)`.
-6. `ToolResult` → truncate to `spec.max_output_bytes` → `TOOL_RESULT(truncated=True)`.
+6. `ToolOutput` → truncate to `spec.max_output_bytes` → `TOOL_RESULT(truncated=True)`.
 7. Any exception → `ToolFailed(TOOL_CRASHED)` with `detail=exception class`; never propagates.
 
 Step 6 is where the reference project loses output: `tools/builtin/read_file.py` returns the full
@@ -1171,13 +1220,16 @@ class ApprovalRule:
 
 class ApprovalPolicy:
     def __init__(self, rules: Sequence[ApprovalRule], *, default: Literal["allow", "deny", "ask"]) -> None: ...
-    def resolve(self, call: ToolCallReady, spec: ToolSpec) -> Literal["allow", "deny", "ask"]: ...
+    def resolve(self, *, name: str, kind: ApprovalKind,
+                subject: str | None = None) -> Literal["allow", "deny", "ask"]: ...
 ```
 
-`ToolSpec.approval` declares `never | always | destructive | network`. The policy maps that plus the
-rules to allow/deny/ask. `ask` emits `APPROVAL_REQUESTED` and awaits a surface callback with a
-timeout (default 120 s). Denial is a **result**, not an abort: the model is told it was denied and
-may choose another approach. Aborting the session on denial is what makes agents feel brittle.
+`ToolSpec.approval` is an `ApprovalKind` (`never | always | destructive | network`, §7.1). The policy
+maps that plus the rules to allow/deny/ask, keyed by tool name and the tool-declared `subject`; it
+takes no event payload, so the policy is testable without an event. `ask` emits
+`APPROVAL_REQUESTED` and awaits a surface callback with a timeout (default 120 s). Denial is a
+**result**, not an abort: the model is told it was denied and may choose another approach. Aborting
+the session on denial is what makes agents feel brittle.
 
 Per-surface outcome mapping is fixed (§9.5): CLI maps keys to the four outcomes, HTTP maps a POST
 body, and a non-interactive surface maps `ask` → `deny` with a logged reason.
@@ -1193,8 +1245,12 @@ body, and a non-interactive surface maps `ask` → `deny` with a logged reason.
 | Missing API key | One red line naming the env var | 1 |
 | Budget exhausted | `SESSION_ENDED(reason)`, normal exit | 0 |
 
-`main.py` installs a single `signal` handler and converts `KeyboardInterrupt` to
-`loop.interrupt()`; the CLI surface never calls `sys.exit` outside its own `main`.
+`main.py` converts `KeyboardInterrupt` at two points: inside a turn it calls
+`loop.interrupt(session_id, by="signal")` and drains again so `INTERRUPTED` and `SESSION_ENDED` are
+persisted before exit; at the `asyncio.run` boundary it maps a stray one to 130. A real `signal`
+handler is not installed, because a handler that needs the runtime cannot be registered before the
+runtime exists and `add_signal_handler` is unavailable on the Windows event loop. The CLI surface
+never calls `sys.exit` outside its own `main`.
 
 ### 5.8 Dependencies
 
@@ -1239,7 +1295,9 @@ are the contract; the names come from §6.
 | ≥ 131 072 | 24 | `full` | |
 | ≥ 262 144 | all | `full` | Hosted reference case. |
 
-Hard rules, enforced by `limits.check_tool_budget()` and asserted in tests:
+Hard rules, enforced by `ToolsetResolver` in `tools/resolver.py` (§7.4) and asserted in tests. The
+resolver owns the budget arithmetic because it is a tool-layer concern: putting it in `llm/limits.py`
+would make `llm/` import `tools/`, which the layer map forbids (§1.1).
 
 1. **Schema tokens ≤ 20% of effective context.** Otherwise drop tools in reverse preset order and
    emit `ConfigProblem(tool_schema_over_budget, dropped=[...])`.
@@ -1263,8 +1321,9 @@ must be byte-identical across turns or local KV-cache reuse is lost.
 
 Rules: no clock time (only date) anywhere in `stable` or `context`; no absolute paths outside
 `context`; no tool schemas in the prompt (they travel in the request's `tools` field); no
-conversation history in any tier. A snapshot test (`tests/snapshots/prompts/hosted.json`) asserts
-that two runs one minute apart produce identical `stable` + `context` bytes.
+conversation history in any tier. A snapshot test (`tests/snapshots/prompts/{profile}.json`, one file
+per synthetic profile in §10.1) asserts that two runs one minute apart produce identical `stable` +
+`context` bytes.
 
 ### A0.4 Schema budget arithmetic
 
@@ -1365,6 +1424,10 @@ safety margin (`compact_at: 0.80`, `refuse_at: 0.95`), so ±15% error cannot cau
 |---|---|---|---|
 | `native_tool_calls` | `true` | `false` | Text protocol must be designed before tools exist. |
 | `max_iterations` | 90 | 40 | Local turns are cheap and numerous. |
+
+The schema defaults above are the long-term ones. The *shipped* M1 config sets 30 because the
+default profile is a free tier where 429s are expected (§A0.9); raise it when a paid profile becomes
+the default, not before.
 | `request_timeout_s` | 120 | 300 | CPU prefill is slow. |
 | `compact_at` | 0.85 | 0.75 | Local windows are small; compact earlier. |
 | `tool_budget` | preset `full` | preset `minimal` | §A0.2. |
@@ -1520,9 +1583,11 @@ class ToolErrorCode(StrEnum):
     DENIED = "denied"
     TIMEOUT = "timeout"
     PATH_DENIED = "path_denied"
+    PATH_TOO_LONG = "path_too_long"
     NOT_FOUND = "not_found"
     TOOL_CRASHED = "tool_crashed"
     OUTPUT_TOO_LARGE = "output_too_large"
+    NOT_INTERACTIVE = "not_interactive"
 
 @dataclass(frozen=True, slots=True)
 class ToolRequires:
@@ -1565,22 +1630,19 @@ class Tool(ABC):
     plugin: ClassVar[bool] = False
 
     @abstractmethod
-    async def run(self, ctx: "ToolContext", args: BaseModel) -> ToolResult: ...
+    async def run(self, ctx: "ToolContext", args: BaseModel) -> ToolOutput: ...
 
     async def availability(self, probe: "PrerequisiteProbe") -> "Availability":
         """Default: all requirements present. Override only for runtime probes (docker)."""
-
-    def resolve_path(self, ctx: "ToolContext", raw: str) -> Result[Path, ToolFailure]:
-        """The ONLY way a tool turns a string into a Path. Enforces RootedPathPolicy."""
 ```
 
 Class attributes, not constructor state: a tool is a stateless adapter over `ToolContext` (cwd,
 sandbox, session id, logger, clock, config). That is what lets `ToolCatalog` instantiate every tool
 once at startup and share them across sessions.
 
-`resolve_path` is the single chokepoint for the sandbox bug in the reference project. Rule: a tool
-that opens a path **must** call it, and `test_no_direct_path_construction` greps tool sources for
-`Path(`, `open(`, and `os.path.*` outside `resolve_path` itself.
+`ToolContext.resolve_path` is the single chokepoint for the sandbox bug in the reference project
+(§7.7). Rule: a tool that opens a path **must** call it, and `test_no_direct_path_construction` greps
+tool sources for `Path(`, `open(`, and `os.path.*` outside `resolve_path` itself.
 
 ### 7.3 Catalog and discovery
 
@@ -1627,6 +1689,8 @@ Discovery order, each step failing loudly:
 
 Validation rules (each is a test, `test_catalog_rejects_*`):
 
+| Rule | Check |
+|---|---|
 | V1 | `spec.name` matches `^[a-z][a-z0-9_]{2,40}$` |
 | V2 | No duplicate names across builtin/plugin/entry-point sources |
 | V3 | `spec.parameters` is a `BaseModel` subclass with `extra="forbid"` |
@@ -1665,8 +1729,13 @@ BASELINE: frozenset[str] = frozenset({"read_file", "todo_list", "clarify"})
 class Resolution:
     names: tuple[str, ...]
     dropped: tuple[str, ...]
+    missing: tuple[str, ...]
     schema_tokens: int
+    budget_tokens: int
     over_budget: bool
+
+def tool_cap(context_tokens: int) -> int | None:
+    """§A0.2 max tools for this window; None above the last row (unlimited)."""
 
 class ToolsetResolver:
     """Pure function of (profile, context, preset). No I/O, no state, no clock."""
@@ -1681,15 +1750,17 @@ class ToolsetResolver:
 Algorithm (deterministic, so it is snapshotted):
 
 1. Start with `PRESETS[preset] ∪ BASELINE ∪ required`, filtered to available entries.
-2. Measure `schema_tokens` with `counter.count_tools(specs)`.
-3. While over budget: drop the lowest-priority name. Priority is explicit —
-   `full > coding_plus > coding > minimal_plus > minimal`, ties broken by name length descending
-   (long schemas go first). Never drop a baseline name; if only baselines remain and it is still
-   over, return `over_budget=True` and the loop refuses to start with a config problem.
+2. Measure `schema_tokens` with `counter.count_tools(specs)` and compute the §A0.2 `tool_cap`.
+3. While over the schema budget **or** over the tool cap: drop the lowest-priority name. Priority is
+   explicit — `full > coding_plus > coding > minimal_plus > minimal`, ties broken by name length
+   descending (long schemas go first) and then by name, so set iteration order can never change the
+   snapshot. Never drop a baseline name; if only baselines remain and it is still over, return
+   `over_budget=True` and the loop refuses to start with a config problem.
 4. Return names, dropped names, measured budget.
 
 `test_resolver_is_pure` calls it twice with the same inputs and asserts equal output plus no I/O.
-`test_resolver_budget_table` asserts the §A0.2 counts for 8k/16k/32k/128k fixtures.
+`test_resolver_budget_table` asserts the §A0.2 counts for 8k/16k/32k/128k fixtures;
+`test_cap_drops_lowest_rank_and_keeps_baseline` pins the 8k cap at six tools.
 
 ### 7.5 Plugin policy
 
@@ -1754,12 +1825,17 @@ class ToolContext:
     cwd: Path                      # already resolved, already validated
     sandbox: PathPolicy
     session_id: str
-    turn_id: str
+    turn_id: str | None
     call_id: str
     logger: Logger
     clock: Clock
-    config: ToolRuntimeConfig      # output caps, terminal prefs, network allowlist
-    emit: Callable[[ToolProgress], None]   # for TOOL_PROGRESS; must not block
+    config: ToolConfig             # output caps, shell, network allowlist (config/models.py)
+    state: MutableMapping[str, object] = field(default_factory=dict)   # per-session, per-tool
+    clarify: ClarifyFn | None = None      # asks the surface a question; None when non-interactive
+    progress: ProgressFn | None = None    # for TOOL_PROGRESS; must not block
+
+    def resolve_path(self, raw: str, *, mode: Mode = "read") -> Result[Path, ToolFailure]:
+        """The only sanctioned way for a tool to turn a string into a Path."""
 ```
 
 ```python
@@ -1777,12 +1853,12 @@ class RootedPathPolicy:
 check via `Path.resolve()`. `allow_outside_read` is how `read_file` can read a vendored doc outside
 the project without weakening writes.
 
-### 7.8 Tool result contract
+### 7.8 Tool output contract
 
 ```python
 # tools/spec.py
 @dataclass(frozen=True, slots=True)
-class ToolResult:
+class ToolOutput:
     ok: bool
     content: str                    # model-visible
     truncated: bool = False
@@ -1793,16 +1869,20 @@ class ToolResult:
     @classmethod
     def success(cls, content: str, *, truncated: bool = False,
                 artifacts: tuple[str, ...] = (),
-                metadata: Mapping[str, str] | None = None) -> ToolResult: ...
+                metadata: Mapping[str, str] | None = None) -> ToolOutput: ...
 
     @classmethod
-    def failed(cls, failure: ToolFailure) -> ToolResult: ...
+    def failed(cls, failure: ToolFailure) -> ToolOutput: ...
 ```
+
+`ToolOutput` is the value `Tool.run` returns; `ToolResult` is the `TOOL_RESULT` event payload; and
+`ToolResultBlock` is the `role=tool` message block that carries the text back to the model. Three
+names, three layers — they must not be conflated.
 
 `failure` is the one field added beyond the first draft of this section. Without it, a tool that fails
 for a normal reason (missing file, denied path) would have to raise, and the loop would need a
 `try/except` around every `run()` to satisfy invariant E3 ("exactly one terminal event per call").
-With it, `Tool.run` returns an `ok=False` result carrying a typed `ToolFailure`, and the loop's single
+With it, `Tool.run` returns an `ok=False` output carrying a typed `ToolFailure`, and the loop's single
 exit point converts that into `TOOL_FAILED` — no exception crosses the tool boundary, and the
 `content` is already the rendered, model-visible explanation.
 
@@ -1851,7 +1931,7 @@ verified Hermes behaviour shaped which module. "Same shape" citations point at
 | `tools/builtin/read_file.py` | `tools/builtin/read_file.py` | `read_file` name and line-numbered output | Sandbox via `ctx.resolve_path`, size cap, encoding fallback |
 | `utils/paths.py` | `tools/sandbox.py` | "resolve then compare" idea | Becomes a policy object with modes, length limits, reparse-point checks |
 | `utils/text.py` | `core/text.py` | Truncation helpers | Returns `(text, truncated)` instead of mutating |
-| `ui/tui.py` | `surfaces/cli/{surface,render}.py` | rich-based rendering | Surface consumes typed events; no business logic in the UI |
+| `ui/tui.py` | `surfaces/cli/surface.py` | rich-based rendering | Surface consumes typed events; no business logic in the UI; rendering stays in `surface.py` |
 | `main.py` | `main.py` | Composition root | Explicit DI of every collaborator; config load returns `Result` |
 
 ### 8.2 Verified Hermes behaviour → module
@@ -1861,7 +1941,7 @@ has no module decision hanging on it.
 
 | Verified behaviour | Module that implements it |
 |---|---|
-| Session lineage on compression (a compressed session points at its parent) | `session/state.py` (`parent_session_id`), `context/compact.py` (§10.4) |
+| Session lineage on compression (a compressed session points at its parent) | `SessionMeta.parent_session_id` in `session/store.py`, `context/compact.py` (§10.4) |
 | `write_file` is baseline, not optional | `tools/baseline.py` |
 | Import-time tool self-registration | `tools/registry.py` |
 | Prompt tiers `stable → context → volatile` | `context/prompt.py`, §A0.3 |
@@ -1885,7 +1965,7 @@ divergence is intentional:
 | Async functions returning generators | `async def` returning a list, awaited twice | `async def` + `AsyncIterator` | §1, §3 |
 | Retry ownership | Inside the stream loop | Pre-first-chunk only, separate module | §4.5 |
 | Error surface | `except Exception: print(...)` | Typed exceptions + `Error` event | §4.6, §3.4 |
-| Message storage | `_messages: list = []` annotation only | Explicit `SessionState` fields | §3, `session/state.py` |
+| Message storage | `_messages: list = []` annotation only | Explicit `SessionState` fields | §3, `session/state.py` (M3; M1 proves the rule with `InMemorySessionStore`) |
 | Model selection | Literal in two files | One config field | §4.9 |
 | Path safety | `os.path.join` | `RootedPathPolicy` | §7.7 |
 | Token counting | Re-encoded every turn | Cached `TokenCounter` | §4.8 |
@@ -1899,6 +1979,8 @@ divergence is intentional:
 A surface is a **transport for events**, not a place where agent logic lives. Five rules, each with
 a test in `tests/unit/test_surface_contract.py`:
 
+| Rule | Statement |
+|---|---|
 | S1 | A surface receives `AgentEvent` and returns nothing from `render()`; it must not mutate session state. |
 | S2 | A surface must render *every* event type or delegate to a documented default (`describe()`), never swallow one silently. |
 | S3 | A surface must be able to express `clarify` and `approval`; if it cannot, it declares `capabilities.clarify = False` and the agent stops asking instead of guessing. |
@@ -1995,11 +2077,25 @@ Rendering rules:
 - Tool calls render as one line `→ read_file(path=src/hermes/main.py)` at start, and one line
   `✓ 42 ms` or `✗ code: message` at the end.
 - Errors render red, one line, no traceback unless `--debug`.
-- `--json` emits one `AgentEvent` JSON per line and nothing else; approval becomes a stdin prompt on
-  stderr so stdout stays machine-parsable.
+- `--json` emits one `AgentEvent` JSON per line on stdout and nothing else: no markup, no spinner, no
+  trailing partial line. It is non-interactive by definition, so it requires `--message` and maps
+  approval to `denied` and clarify to `NO_ANSWER` with reason `non_interactive` (§9.5). Diagnostics
+  still go to stderr, so stdout stays machine-parsable.
+- `surface.json_output: false` is the config default, and `--json` overrides it for one run. When
+  either is on, `interactive` is forced off, so JSONL output can never sit behind a prompt.
 
 `CliSurface` is the only file allowed to use `click`/`rich` for business output, and the only file
 allowed to call `print`.
+
+Every command is thin: it loads config, calls the same `discover_catalog()` / `build()` the loop uses,
+and returns a code from §5.7. No command calls a model except `chat`.
+
+| Command | Contract |
+|---|---|
+| `hermes chat` | one turn with `--message`, a REPL without; `--json` emits one event per line |
+| `hermes doctor` | environment table; amber is informational, red fails the command |
+| `hermes tools` | catalogue with approval kind; `--schema NAME` prints the exact schema the model sees |
+| `hermes init` | writes `DEFAULT_CONFIG_YAML`; refuses to overwrite without `--force` |
 
 ### 9.5 Clarify and approval per surface
 
@@ -2149,7 +2245,7 @@ Markers, registered in `pyproject.toml`:
 | `live` | hits a real provider; needs a key | excluded |
 | `slow` | > 5 s or spawns many processes | excluded by default |
 | `windows` | Windows-only behaviour | run only on Windows |
-| `flaky` | known timing tolerance, `reruns=1` | included |
+| `flaky` | known timing tolerance; a quarantine label only — no automatic rerun (no `pytest-rerunfailures` dependency) | included, investigated |
 
 Default invocation: `pytest -m "not live and not slow"`. CI runs that, plus `ruff check` and
 `mypy src`. A `live` failure never blocks a merge; it blocks a release.
@@ -2198,7 +2294,7 @@ class TurnScript:
     tool_calls: tuple[ScriptedCall, ...] = ()
     finish_reason: FinishReason = FinishReason.STOP
     error: TransportError | None = None
-    usage: Usage | None = None
+    usage: UsageStats | None = None
     chunk_size: int = 8                                  # exercises delta accumulation
     delay_s: float = 0.0                                 # via FakeClock, never real sleep
 ```
@@ -2245,8 +2341,10 @@ terminal *backend* lands in M1 even though the terminal *tool* lands in M2.
 | 15 | `$PROFILE` writing a banner | no banner (proves `-NoProfile`) |
 | 16 | 100 sequential runs | no `hermes-*.ps1` left in temp |
 
-Cases 7 and 16 are the flaky ones: both marked `flaky(reruns=1)` with a documented tolerance (case
-7: `+1.0 s`; case 16: allow zero files matching `hermes-*.ps1` in the temp root after each run).
+Cases 7 and 16 are the flaky ones: both carry the `flaky` quarantine marker with a documented
+tolerance (case 7: `+1.0 s`; case 16: allow zero files matching `hermes-*.ps1` in the temp root after
+each run). The marker is a label, not a retry: `pytest-rerunfailures` is deliberately not a
+dependency, so a failure here is investigated rather than masked.
 Case 14 is written in M1 and asserted in M2 when `apply_patch` exists.
 
 `hermes doctor` is the manual counterpart: shell path + version, `rg` path + version, code page,
@@ -2271,7 +2369,7 @@ if a tool is in a preset, its spec, tests, and approval rule exist.
 
 ### M1 — Foundation (the walking skeleton)
 
-**Build:** `core/*`, `config/*`, `llm/{types,transport,openai_chat,openrouter,fake,retry,errors,parse,limits,tokens}`, `agent/{loop,state,stop,approval}`, `tools/{spec,base,catalog,resolver,presets,baseline,sandbox,registry}`, 3 builtins (`read_file`, `todo_list`, `clarify`), `surfaces/base.py`, `surfaces/cli/*`, `main.py`, `tools/terminal/{base,local}.py`.
+**Build:** `core/*`, `config/*`, `llm/{types,transport,openai_chat,openrouter,fake,retry,errors,parse,limits,tokens}`, `agent/{loop,turn_state,stop,approval}`, `tools/{spec,base,catalog,resolver,presets,baseline,sandbox,registry}`, 3 builtins (`read_file`, `todo_list`, `clarify`), `surfaces/base.py`, `surfaces/cli/*`, `main.py`, `tools/terminal/{base,local}.py`.
 
 **Ships:** 3 tools, 1 surface, 1 live smoke test, 1 terminal backend (not yet exposed as a tool).
 
@@ -2282,7 +2380,8 @@ if a tool is in a preset, its spec, tests, and approval rule exist.
 3. All 16 Windows terminal cases pass on PowerShell 5.1; `rg` detected; no temp-file or child-process leaks after 100 runs.
 4. `parallel_tool_calls=false`, `max_iterations=30`, `HeuristicCounter` selected from `tokenizer: cohere`.
 5. Ctrl+C → exit 130; missing key → one red line, exit 1, no traceback.
-6. `ruff` and `mypy src` clean; `tests/snapshots/prompts/hosted.json` shows no clock in `stable`/`context`.
+6. `ruff` and `mypy src` clean; `tests/snapshots/prompts/{profile}.json` shows no clock in
+   `stable`/`context`.
 7. `hermes doctor` prints a green Windows block.
 
 **Risks:** PowerShell quoting (mitigated by `-File` + BOM), free-tier rate limits (mitigated by R4),
@@ -2290,7 +2389,7 @@ if a tool is in a preset, its spec, tests, and approval rule exist.
 
 ### M2 — Editing and execution (the agent becomes useful)
 
-**Build:** `write_file`, `apply_patch`, `list_dir`, `search_files` (+ `PythonSearchBackend`), `terminal` tool, `process_manage`, `session/sqlite.py` (messages only), approval rules for destructive tools.
+**Build:** `write_file`, `apply_patch`, `list_dir`, `search_files` (+ `PythonSearchBackend`), `terminal` tool, `process_manage`, `session/sqlite.py` (sessions, messages, events, bounded process receipts), approval rules for destructive tools.
 
 **Done when:** given "make the failing test pass", the agent reads, edits, runs `pytest`, and reaches
 green in ≤ 12 iterations on Windows, with one approval prompt for the first destructive action and
@@ -2300,7 +2399,7 @@ none thereafter in the session.
 
 ### M3 — Memory and sessions
 
-**Build:** `session/sqlite.py` (events + FTS5), `memory/{store,sqlite,render}.py`, `memory` (read/write/list), `session_search`, `hermes sessions list|show|replay`.
+**Build:** `session/sqlite.py` (FTS5 indexes over the M2 events and messages), `memory/{store,sqlite,render}.py`, `memory` (read/write/list), `session_search`, `hermes sessions list|show|replay`.
 
 **Done when:** restart preserves a session; `MEMORY.md` regenerates byte-identically from the DB;
 `session_search` finds a fact stated five sessions ago; replay of a recorded session matches its
@@ -2430,6 +2529,7 @@ Revisit only if plugins are shared across machines.
 | **Preset** | A named toolset (`minimal`…`full`) resolved against a budget (§7.4). |
 | **Projection** | A human-readable file rendered from the DB (`MEMORY.md`) (§8.2). |
 | **Surface** | An adapter that renders events and produces inbound commands (§9.2). |
+| **ToolOutput** | The value `Tool.run` returns. Distinct from `ToolResult` (the `TOOL_RESULT` event payload) and from `ToolResultBlock` (the `role=tool` message block) (§7.8). |
 | **Toolset** | A set of tools selected together by the resolver. |
 | **Transport** | A provider adapter that turns `ChatRequest` into `StreamEvent`s (§4.2). |
 
@@ -2440,11 +2540,13 @@ Revisit only if plugins are shared across machines.
 | `core/events.py` | §3 | M1 |
 | `core/result.py`, `errors.py`, `ids.py`, `clock.py`, `logging.py`, `text.py` | §3.5, §11.6 | M1 |
 | `config/models.py`, `loader.py`, `defaults.py` | §4.9, §7.5 | M1 |
+| `core/messages.py` | §4.1 | M1 |
 | `llm/types.py`, `transport.py` | §4.1–4.2 | M1 |
 | `llm/openai_chat.py`, `openrouter.py`, `fake.py` | §4.3–4.4, §11.3 | M1 |
 | `llm/retry.py`, `errors.py` | §4.5–4.6 | M1 |
-| `llm/parse.py`, `limits.py`, `tokens.py` | §4.7–4.8 | M1 |
-| `agent/loop.py`, `state.py`, `stop.py`, `approval.py` | §5 | M1 |
+| `llm/parse.py`, `limits.py` | §4.7, §4.9 | M1 |
+| `core/tokens.py`, `llm/tokens.py` | §4.8 | M1 |
+| `agent/loop.py`, `turn_state.py`, `stop.py`, `approval.py` | §5 | M1 |
 | `tools/spec.py`, `base.py`, `catalog.py`, `resolver.py`, `presets.py`, `baseline.py`, `sandbox.py`, `registry.py`, `schema.py` | §7 | M1 |
 | `tools/builtin/read_file.py`, `todo_list.py`, `clarify.py` | §6.1 | M1 |
 | `tools/terminal/base.py`, `local.py` | §11.5 | M1 |

@@ -14,6 +14,7 @@ SESSION = "ses"
 TURN = "trn"
 EVENT = "evt"
 CALL = "cal"
+RECEIPT = "rcp"
 
 
 def _new(prefix: str) -> str:
@@ -35,3 +36,7 @@ def new_event_id() -> str:
 
 def new_call_id() -> str:
     return _new(CALL)
+
+
+def new_receipt_id() -> str:
+    return _new(RECEIPT)

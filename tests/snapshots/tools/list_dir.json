@@ -1,0 +1,39 @@
+{
+  "function": {
+    "description": "Lists entries under a directory inside the project root. Directories end with `/`. Hidden entries are skipped unless include_hidden is true. Use depth to descend, and search_files when you already know what text you are looking for.",
+    "name": "list_dir",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "depth": {
+          "default": 1,
+          "description": "How many levels to descend.",
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "include_hidden": {
+          "default": false,
+          "description": "Include dotfiles and dot-directories.",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 200,
+          "description": "Maximum entries to return.",
+          "maximum": 2000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "default": ".",
+          "description": "Directory to list, relative to the project root.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

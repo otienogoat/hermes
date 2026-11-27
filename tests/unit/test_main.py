@@ -7,8 +7,10 @@ from pathlib import Path
 from click.testing import CliRunner, Result
 
 from hermes.config.defaults import DEFAULT_CONFIG_YAML, default_config
+from hermes.config.models import SessionConfig
 from hermes.core.result import Err, Ok
 from hermes.main import build, main, make_transport
+from tests.helpers import config_for, config_yaml
 
 
 def fake_profile() -> object:
@@ -22,15 +24,22 @@ def test_fake_transport_builds() -> None:
 
 
 def test_unbuilt_transport_is_an_explicit_error() -> None:
-    result = make_transport(default_config().profile("main"))
+    profile = default_config().profile("main").model_copy(update={"transport": "local"})
+    result = make_transport(profile)
     assert isinstance(result, Err)
     assert result.error.code == "transport_not_implemented"
-    assert "openrouter" in result.error.message
+    assert "local" in result.error.message
+
+
+def test_openrouter_transport_builds_without_touching_the_network() -> None:
+    result = make_transport(default_config().profile("main"), api_key="test")
+    assert isinstance(result, Ok)
+    assert result.value.name == "openrouter"
 
 
 async def test_unknown_profile_is_reported_with_the_available_names(tmp_path: Path) -> None:
     result = await build(
-        default_config(), cwd=tmp_path, profile_name="nope", interactive=False
+        config_for(tmp_path), cwd=tmp_path, profile_name="nope", interactive=False
     )
     assert isinstance(result, Err)
     assert result.error.code == "unknown_profile"
@@ -39,7 +48,7 @@ async def test_unknown_profile_is_reported_with_the_available_names(tmp_path: Pa
 
 async def test_missing_project_root_is_reported(tmp_path: Path) -> None:
     result = await build(
-        default_config(),
+        config_for(tmp_path),
         cwd=tmp_path / "absent",
         profile_name="fake",
         interactive=False,
@@ -50,18 +59,19 @@ async def test_missing_project_root_is_reported(tmp_path: Path) -> None:
 
 async def test_fake_profile_builds_a_runtime(tmp_path: Path) -> None:
     result = await build(
-        default_config(), cwd=tmp_path, profile_name="fake", interactive=False
+        config_for(tmp_path), cwd=tmp_path, profile_name="fake", interactive=False
     )
     assert isinstance(result, Ok)
     runtime = result.value
     assert runtime.profile.transport == "fake"
     assert runtime.session_id.startswith("ses_")
     assert runtime.surface.interactive is False
+    await runtime.close()
 
 
 async def test_build_honours_an_explicit_session_id(tmp_path: Path) -> None:
     result = await build(
-        default_config(),
+        config_for(tmp_path),
         cwd=tmp_path,
         profile_name="fake",
         interactive=False,
@@ -69,6 +79,20 @@ async def test_build_honours_an_explicit_session_id(tmp_path: Path) -> None:
     )
     assert isinstance(result, Ok)
     assert result.value.session_id == "ses_fixed"
+    await result.value.close()
+
+
+async def test_unopenable_session_database_is_reported(tmp_path: Path) -> None:
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    config = config_for(tmp_path).model_copy(
+        update={"session": SessionConfig(db_path=blocker / "hermes.db")}
+    )
+
+    result = await build(config, cwd=tmp_path, profile_name="fake", interactive=False)
+
+    assert isinstance(result, Err)
+    assert result.error.code == "session_store_unavailable"
 
 
 def test_init_writes_the_shipped_config(tmp_path: Path) -> None:
@@ -96,7 +120,7 @@ def test_init_overwrites_with_force(tmp_path: Path) -> None:
 
 def test_chat_with_the_fake_profile_runs_offline(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+    config_path.write_text(config_yaml(tmp_path), encoding="utf-8")
     result: Result = CliRunner().invoke(
         main,
         [
@@ -117,7 +141,7 @@ def test_chat_with_the_fake_profile_runs_offline(tmp_path: Path) -> None:
 
 def test_chat_reports_an_unknown_profile(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
+    config_path.write_text(config_yaml(tmp_path), encoding="utf-8")
     result: Result = CliRunner().invoke(
         main,
         [
@@ -132,5 +156,5 @@ def test_chat_reports_an_unknown_profile(tmp_path: Path) -> None:
             "hello",
         ],
     )
-    assert result.exit_code == 2
+    assert result.exit_code == 1
     assert "unknown_profile" in result.output

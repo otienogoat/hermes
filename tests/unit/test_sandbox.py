@@ -56,7 +56,7 @@ def test_long_path_is_refused_with_a_readable_error(tmp_path: Path) -> None:
     long_name = "a" * (HARD_PATH_LIMIT + 10)
     result = policy.check(Path(long_name), mode="read")
     assert result.is_err
-    assert result.error.code.value == "path_denied"
+    assert result.error.code.value == "path_too_long"
     assert "long paths" in (result.error.hint or "").lower()
 
 

@@ -87,7 +87,7 @@ def policy(**kwargs: float | int) -> RetryPolicy:
     return RetryPolicy(**defaults)  # type: ignore[arg-type]
 
 
-async def test_r1_no_retry_after_the_first_chunk() -> None:
+async def test_no_retry_after_first_token() -> None:
     class AfterFirstChunk(Transport):
         name = "after"
         capabilities = TransportCapabilities()
@@ -112,7 +112,7 @@ async def test_r1_no_retry_after_the_first_chunk() -> None:
     assert clock.sleeps == []
 
 
-async def test_r2_rate_limit_is_retried_then_succeeds() -> None:
+async def test_retryable_codes() -> None:
     transport = SequenceTransport([Step(error=RateLimitError("slow", status=429)), Step(text="ok")])
     clock = FakeClock()
     events = await collect(transport, policy(), clock)
@@ -120,8 +120,6 @@ async def test_r2_rate_limit_is_retried_then_succeeds() -> None:
     assert events[0].kind is StreamKind.TEXT
     assert clock.sleeps == [0.5]
 
-
-async def test_r2_server_and_connection_errors_are_retryable() -> None:
     errors = (ServerError("boom", status=503), ConnectionError_("reset"), TimeoutError_("late"))
     for error in errors:
         transport = SequenceTransport([Step(error=error), Step(text="ok")])
@@ -130,7 +128,7 @@ async def test_r2_server_and_connection_errors_are_retryable() -> None:
         assert events[0].kind is StreamKind.TEXT
 
 
-async def test_r3_terminal_status_is_not_retried() -> None:
+async def test_terminal_codes() -> None:
     transport = SequenceTransport([Step(error=AuthError("no key", status=401))])
     events = await collect(transport, policy(), FakeClock())
     assert transport.calls == 1
@@ -138,10 +136,8 @@ async def test_r3_terminal_status_is_not_retried() -> None:
     assert events[-1].error is not None
     assert events[-1].error.status == 401
 
-
-async def test_r3_context_overflow_is_not_retried() -> None:
-    error = TransportError("too long", status=400, retryable=False)
-    transport = SequenceTransport([Step(error=error)])
+    overflow = TransportError("too long", status=400, retryable=False)
+    transport = SequenceTransport([Step(error=overflow)])
     await collect(transport, policy(), FakeClock())
     assert transport.calls == 1
 
@@ -153,7 +149,7 @@ async def test_r3_protocol_error_retried_once_only() -> None:
     assert transport.calls == 2
 
 
-async def test_r4_retry_after_wins_over_computed_delay() -> None:
+async def test_retry_after_honoured() -> None:
     transport = SequenceTransport(
         [Step(error=RateLimitError("slow", status=429, retry_after_s=2.5)), Step(text="ok")]
     )
@@ -162,7 +158,7 @@ async def test_r4_retry_after_wins_over_computed_delay() -> None:
     assert clock.sleeps == [2.5]
 
 
-async def test_r4_absurd_retry_after_is_capped_by_policy() -> None:
+async def test_retry_after_is_capped_by_policy() -> None:
     transport = SequenceTransport(
         [Step(error=RateLimitError("slow", status=429, retry_after_s=600)), Step(text="ok")]
     )
@@ -171,7 +167,7 @@ async def test_r4_absurd_retry_after_is_capped_by_policy() -> None:
     assert clock.sleeps == [1.0]
 
 
-async def test_r5_exhaustion_yields_an_error_and_does_not_raise() -> None:
+async def test_exhausted_yields_error() -> None:
     transport = SequenceTransport(
         [Step(error=ServerError("boom", status=500)) for _ in range(3)]
     )
@@ -180,7 +176,7 @@ async def test_r5_exhaustion_yields_an_error_and_does_not_raise() -> None:
     assert events[-1].kind is StreamKind.ERROR
 
 
-async def test_r6_cancellation_propagates_and_is_not_retried() -> None:
+async def test_cancel_propagates() -> None:
     transport = CancelTransport()
     with pytest.raises(asyncio.CancelledError):
         await collect(transport, policy(), FakeClock())

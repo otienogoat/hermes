@@ -1,9 +1,13 @@
-"""ToolSpec, ToolResult, ToolFailure.
+"""ToolSpec, ToolOutput, ToolFailure.
 
 One frozen spec describes a tool to three consumers: the model (JSON Schema), the runtime
 (validation, budget, timeouts), and the operator (`hermes tools`). There is no second declaration.
 
-`ToolResult.failure` is the one field added beyond PLAN.md §7.8: it lets `Tool.run` report an
+`ToolOutput` is the value `Tool.run` returns. It is not the `TOOL_RESULT` event payload
+(`core/events.py::ToolResult`) and not the `role=tool` message block
+(`core/messages.py::ToolResultBlock`) — three names, three layers (PLAN.md §7.8).
+
+`ToolOutput.failure` is the one field added beyond PLAN.md §7.8: it lets `Tool.run` report an
 expected failure as a value, so the loop's single exit point can emit `TOOL_FAILED` without
 exceptions crossing the tool boundary.
 """
@@ -25,15 +29,14 @@ SUMMARY_LIMIT = 80
 DESCRIPTION_LIMIT = 600
 SUPPORTED_SPEC_VERSIONS = frozenset({1})
 
-ApprovalKind = Literal["never", "always", "destructive", "network"]
-SchemaDetail = Literal["summary", "full"]
-
-
-class Approval(StrEnum):
+class ApprovalKind(StrEnum):
     NEVER = "never"
     ALWAYS = "always"
     DESTRUCTIVE = "destructive"
     NETWORK = "network"
+
+
+SchemaDetail = Literal["summary", "full"]
 
 
 class ToolErrorCode(StrEnum):
@@ -43,6 +46,7 @@ class ToolErrorCode(StrEnum):
     DENIED = "denied"
     TIMEOUT = "timeout"
     PATH_DENIED = "path_denied"
+    PATH_TOO_LONG = "path_too_long"
     NOT_FOUND = "not_found"
     TOOL_CRASHED = "tool_crashed"
     OUTPUT_TOO_LARGE = "output_too_large"
@@ -70,7 +74,7 @@ class ToolFailure:
 
 
 @dataclass(frozen=True, slots=True)
-class ToolResult:
+class ToolOutput:
     ok: bool
     content: str
     truncated: bool = False
@@ -86,7 +90,7 @@ class ToolResult:
         truncated: bool = False,
         artifacts: tuple[str, ...] = (),
         metadata: Mapping[str, str] | None = None,
-    ) -> ToolResult:
+    ) -> ToolOutput:
         return cls(
             ok=True,
             content=content,
@@ -96,7 +100,7 @@ class ToolResult:
         )
 
     @classmethod
-    def failed(cls, failure: ToolFailure) -> ToolResult:
+    def failed(cls, failure: ToolFailure) -> ToolOutput:
         return cls(ok=False, content=failure.render(), failure=failure)
 
 
@@ -115,7 +119,7 @@ class ToolSpec:
     parameters: type[BaseModel]
     spec_version: int = 1
     requires: ToolRequires = ToolRequires()
-    approval: ApprovalKind = "never"
+    approval: ApprovalKind = ApprovalKind.NEVER
     timeout_s: float = 30.0
     max_output_bytes: int = 64 * 1024
     concurrency_safe: bool = False

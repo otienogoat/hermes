@@ -23,9 +23,10 @@ from hermes.core.clock import Clock
 from hermes.core.logging import Logger
 from hermes.core.result import Result
 from hermes.tools.sandbox import Mode, PathPolicy
-from hermes.tools.spec import Availability, ToolFailure, ToolResult, ToolSpec
+from hermes.tools.spec import Availability, ToolFailure, ToolOutput, ToolSpec
 
 if TYPE_CHECKING:
+    from hermes.core.receipts import ReceiptStore
     from hermes.tools.catalog import PrerequisiteProbe
 
 ClarifyFn = Callable[[str, tuple[str, ...]], Awaitable[str | None]]
@@ -45,6 +46,7 @@ class ToolContext:
     state: MutableMapping[str, object] = field(default_factory=dict)
     clarify: ClarifyFn | None = None
     progress: ProgressFn | None = None
+    receipts: ReceiptStore | None = None
 
     def resolve_path(self, raw: str, *, mode: Mode = "read") -> Result[Path, ToolFailure]:
         """The only sanctioned way for a tool to turn a string into a path."""
@@ -60,8 +62,8 @@ class Tool(ABC):
     plugin: ClassVar[bool] = False
 
     @abstractmethod
-    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
-        """Execute one call. Expected failures are returned as `ToolResult.failed`."""
+    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
+        """Execute one call. Expected failures are returned as `ToolOutput.failed`."""
 
     def availability(self, probe: PrerequisiteProbe) -> Availability:
         missing = tuple(

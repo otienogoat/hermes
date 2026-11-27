@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from hermes.agent.state import ALLOWED, TERMINAL, LoopPhase, PhaseMachine
+from hermes.agent.turn_state import ALLOWED, TERMINAL, LoopPhase, PhaseMachine
 from hermes.core.errors import IllegalTransition
 
 

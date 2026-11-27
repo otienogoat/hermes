@@ -1,0 +1,52 @@
+{
+  "function": {
+    "description": "Manages a background command across calls. action=start runs command and returns a session id; poll reports whether it finished; wait blocks up to timeout_s then kills the tree; log returns output so far; kill stops the tree. A non-zero exit is a normal result, not an error. Use terminal for commands that finish quickly.",
+    "name": "process_manage",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "start a command, or poll/wait/log/kill an existing session.",
+          "enum": [
+            "start",
+            "poll",
+            "wait",
+            "log",
+            "kill"
+          ],
+          "type": "string"
+        },
+        "command": {
+          "default": null,
+          "description": "Command line to start. Required when action=start.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "cwd": {
+          "default": ".",
+          "description": "Working directory for start, relative to the project root.",
+          "type": "string"
+        },
+        "session": {
+          "default": null,
+          "description": "Session id returned by start. Required for poll/wait/log/kill.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "timeout_s": {
+          "default": 30.0,
+          "description": "Seconds wait blocks before killing the tree.",
+          "maximum": 110.0,
+          "minimum": 0.1,
+          "type": "number"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

@@ -1,165 +1,34 @@
-"""Provider-neutral request/response types.
+"""Request and stream types for the transport boundary.
 
-Nothing provider-specific may appear above `llm/`: the agent builds a `ChatRequest`, a transport
-turns it into bytes, and `StreamEvent` comes back. Messages are lists of blocks rather than
-``content: str | None`` plus ``tool_calls``, which is what makes tool-call pairing survive
-compaction and replay (PLAN.md §4.1, §10).
+The conversation vocabulary (`Role`, `Message`, `ContentBlock`, `ToolSchema`) lives in
+`core/messages.py`; this module holds only what a transport consumes and produces. It imports from
+`core/` and does not re-export, so `context/`, `session/` and `tools/` never need to import `llm/`
+(PLAN.md §1.1, §4.1). Nothing provider-specific may appear here either: the agent builds a
+`ChatRequest`, a transport turns it into bytes, and `StreamEvent` comes back.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import ClassVar, Literal
+from typing import Literal
 
 from hermes.core.events import FinishReason
+from hermes.core.messages import Message, ToolSchema
 from hermes.llm.errors import TransportError
 
 __all__ = [
-    "BlockKind",
     "ChatRequest",
-    "ContentBlock",
-    "FinishReason",
-    "Message",
-    "Role",
     "StreamEvent",
     "StreamKind",
-    "TextBlock",
-    "ToolCallBlock",
     "ToolChoice",
-    "ToolResultBlock",
-    "ToolSchema",
     "UsageStats",
 ]
 
 ToolChoice = Literal["auto", "none", "required"]
 ResponseFormat = Literal["text", "json_object"]
-
-
-class Role(StrEnum):
-    SYSTEM = "system"
-    USER = "user"
-    ASSISTANT = "assistant"
-    TOOL = "tool"
-
-
-class BlockKind(StrEnum):
-    TEXT = "text"
-    TOOL_CALL = "tool_call"
-    TOOL_RESULT = "tool_result"
-    IMAGE = "image"
-
-
-@dataclass(frozen=True, slots=True)
-class TextBlock:
-    text: str
-    kind: ClassVar[BlockKind] = BlockKind.TEXT
-
-
-@dataclass(frozen=True, slots=True)
-class ToolCallBlock:
-    call_id: str
-    name: str
-    arguments: Mapping[str, object]
-    raw_arguments: str
-    kind: ClassVar[BlockKind] = BlockKind.TOOL_CALL
-
-
-@dataclass(frozen=True, slots=True)
-class ToolResultBlock:
-    call_id: str
-    name: str
-    content: str
-    ok: bool
-    kind: ClassVar[BlockKind] = BlockKind.TOOL_RESULT
-
-
-ContentBlock = TextBlock | ToolCallBlock | ToolResultBlock
-
-
-@dataclass(frozen=True, slots=True)
-class Message:
-    role: Role
-    blocks: tuple[ContentBlock, ...] = ()
-    name: str | None = None
-
-    @classmethod
-    def user(cls, text: str) -> Message:
-        return cls(role=Role.USER, blocks=(TextBlock(text=text),))
-
-    @classmethod
-    def system(cls, text: str) -> Message:
-        return cls(role=Role.SYSTEM, blocks=(TextBlock(text=text),))
-
-    @classmethod
-    def assistant(cls, blocks: Sequence[ContentBlock]) -> Message:
-        return cls(role=Role.ASSISTANT, blocks=tuple(blocks))
-
-    @classmethod
-    def tool_result(cls, block: ToolResultBlock) -> Message:
-        return cls(role=Role.TOOL, blocks=(block,), name=block.name)
-
-    def text(self) -> str:
-        """Concatenated user-visible text: text blocks and tool-result content."""
-        parts: list[str] = []
-        for block in self.blocks:
-            if isinstance(block, TextBlock):
-                parts.append(block.text)
-            elif isinstance(block, ToolResultBlock):
-                parts.append(block.content)
-        return "".join(parts)
-
-    def tool_calls(self) -> tuple[ToolCallBlock, ...]:
-        return tuple(block for block in self.blocks if isinstance(block, ToolCallBlock))
-
-    def to_dict(self) -> dict[str, object]:
-        blocks: list[dict[str, object]] = []
-        for block in self.blocks:
-            match block:
-                case TextBlock():
-                    blocks.append({"kind": block.kind.value, "text": block.text})
-                case ToolCallBlock():
-                    blocks.append(
-                        {
-                            "kind": block.kind.value,
-                            "call_id": block.call_id,
-                            "name": block.name,
-                            "arguments": dict(block.arguments),
-                            "raw_arguments": block.raw_arguments,
-                        }
-                    )
-                case ToolResultBlock():
-                    blocks.append(
-                        {
-                            "kind": block.kind.value,
-                            "call_id": block.call_id,
-                            "name": block.name,
-                            "content": block.content,
-                            "ok": block.ok,
-                        }
-                    )
-        return {"role": self.role.value, "name": self.name, "blocks": blocks}
-
-
-@dataclass(frozen=True, slots=True)
-class ToolSchema:
-    name: str
-    description: str
-    parameters: Mapping[str, object]
-    strict: bool = True
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": dict(self.parameters),
-                "strict": self.strict,
-            },
-        }
 
 
 @dataclass(frozen=True, slots=True)

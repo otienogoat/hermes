@@ -1,0 +1,25 @@
+{
+  "function": {
+    "description": "Applies one or more edits, each replacing an exact old_text with new_text. By default old_text must occur exactly once; set replace_all for every occurrence. All edits are validated before any file is written, and the file's CRLF/LF line endings are preserved. Use write_file to create a new file.",
+    "name": "apply_patch",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "edits": {
+          "description": "Edits applied in order; all are validated before any file is written.",
+          "items": {
+            "$ref": "#/$defs/PatchEdit"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "edits"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

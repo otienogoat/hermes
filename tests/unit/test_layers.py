@@ -83,13 +83,88 @@ def test_surfaces_do_not_import_business_layers(path: Path) -> None:
         )
 
 
+def test_no_layer_below_llm_imports_llm() -> None:
+    """PLAN.md §1.1: the shared vocabulary is in `core/`, so nothing needs a sideways `llm/` import.
+
+    This is the check that keeps Fix A fixed: `core/messages.py` and `core/tokens.py` exist
+    precisely so `config/`, `tools/`, `context/` and `session/` never import `llm/`. If a type moves
+    back into `llm/`, this test names the offending module instead of letting the layer map rot.
+    """
+    for path in source_files():
+        if layer_of(path) not in {"config", "tools", "context", "session"}:
+            continue
+        for module in hermes_imports(path):
+            assert not module.startswith("hermes.llm"), (
+                f"{path.relative_to(SRC)} imports {module}; import from core/ instead"
+            )
+
+
+def test_core_imports_nothing_above_it() -> None:
+    """`core/` is L0: stdlib and pydantic only, never another `hermes` layer."""
+    for path in source_files():
+        if layer_of(path) != "core":
+            continue
+        for module in hermes_imports(path):
+            assert module.startswith("hermes.core"), (
+                f"{path.relative_to(SRC)} imports {module}; core/ must not depend on any layer"
+            )
+
+
+def test_context_does_not_import_tools() -> None:
+    """Tool selection is orchestration: the loop resolves the toolset and injects the schemas.
+
+    `ContextManager.build()` takes `Sequence[ToolSchema]`, so `context/` never reads the catalog
+    (PLAN.md §1.1, §5.4). This is a stricter statement than the rank check, which would allow the
+    sideways edge because both layers share a rank.
+    """
+    for path in source_files():
+        if layer_of(path) != "context":
+            continue
+        for module in hermes_imports(path):
+            assert not module.startswith("hermes.tools"), (
+                f"{path.relative_to(SRC)} imports {module}; pass schemas in from agent/ instead"
+            )
+
+
+def test_no_direct_path_construction() -> None:
+    """Mistake 5: a tool must reach the filesystem only through `ToolContext.resolve_path`.
+
+    `tools/base.py` owns the single `Path(raw)` call; builtin tools receive an already-validated
+    path. Scanning the AST (not the text) keeps the check honest about comments and strings.
+    """
+    builtins = SRC / "tools" / "builtin"
+    forbidden = {"Path", "open"}
+    for path in sorted(builtins.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden, (
+                    f"{path.name}:{node.lineno} constructs a path directly; "
+                    "use ctx.resolve_path() instead"
+                )
+            if isinstance(node, ast.Attribute) and node.attr == "path":
+                owner = node.value
+                if isinstance(owner, ast.Name) and owner.id == "os":
+                    raise AssertionError(
+                        f"{path.name}:{node.lineno} uses os.path; use ctx.resolve_path() instead"
+                    )
+
+
 def test_no_model_literal_outside_config() -> None:
+    """Mistake 4: the model id lives in `LLMProfile.model` and nowhere else.
+
+    A provider's *endpoint* is not a model id: `llm/openrouter.py` owns OpenRouter's base URL by
+    design (PLAN.md §4.4), and a profile may override it. Only model identifiers are greppable
+    facts that must not be duplicated.
+    """
     for path in source_files():
         relative = path.relative_to(SRC)
         if relative.parts[0] == "config":
             continue
         text = path.read_text(encoding="utf-8")
         assert "north-mini-code" not in text, f"model id leaked into {relative}"
+        if relative.as_posix() == "llm/openrouter.py":
+            continue
         assert "openrouter.ai/" not in text, f"base URL leaked into {relative}"
 
 

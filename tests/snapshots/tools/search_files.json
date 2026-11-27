@@ -1,0 +1,48 @@
+{
+  "function": {
+    "description": "Searches text files inside the project root and returns one hit per line as path:line:text. Uses ripgrep when installed and an equivalent Python scan otherwise. Use glob to narrow by filename and fixed_strings for literal text.",
+    "name": "search_files",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "case_sensitive": {
+          "default": false,
+          "description": "Match case exactly.",
+          "type": "boolean"
+        },
+        "fixed_strings": {
+          "default": false,
+          "description": "Treat pattern as literal text instead of a regex.",
+          "type": "boolean"
+        },
+        "glob": {
+          "default": null,
+          "description": "Only files matching this glob, e.g. '*.py'.",
+          "type": "string"
+        },
+        "max_results": {
+          "default": 100,
+          "description": "Maximum hits before truncation.",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "default": ".",
+          "description": "Directory to search, relative to the project root.",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Regular expression (or literal text with fixed_strings).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

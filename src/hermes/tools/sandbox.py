@@ -5,7 +5,7 @@ every tool turns a string into a `Path` through `Tool.resolve_path`, which deleg
 `PathPolicy`. Reads may be broadened (`allow_outside_read`); writes and executions may not.
 
 Windows specifics from the audit: long paths are disabled, so a 260-character path is refused with a
-readable `path_denied` instead of an `OSError`.
+readable `path_too_long` instead of an `OSError`.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ class RootedPathPolicy:
         if len(rendered) >= self._hard_limit:
             return Err(
                 ToolFailure(
-                    code=ToolErrorCode.PATH_DENIED,
+                    code=ToolErrorCode.PATH_TOO_LONG,
                     message=f"path is {len(rendered)} characters; limit is {self._hard_limit}",
                     hint="Windows long paths are disabled; move the project closer to the root",
                 )

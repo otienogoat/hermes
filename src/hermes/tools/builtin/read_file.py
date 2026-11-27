@@ -13,7 +13,7 @@ from hermes.core.result import Err
 from hermes.core.text import truncate_bytes
 from hermes.tools.base import Tool, ToolContext
 from hermes.tools.registry import register
-from hermes.tools.spec import ToolErrorCode, ToolFailure, ToolResult, ToolSpec
+from hermes.tools.spec import ToolErrorCode, ToolFailure, ToolOutput, ToolSpec
 
 MAX_LINES = 4000
 
@@ -46,22 +46,22 @@ class ReadFile(Tool):
         tags=frozenset({"fs", "read"}),
     )
 
-    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
+    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
         if not isinstance(args, ReadFileArgs):
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(ToolErrorCode.INVALID_ARGUMENTS, "expected ReadFileArgs")
             )
         resolved = ctx.resolve_path(args.path, mode="read")
         if isinstance(resolved, Err):
-            return ToolResult.failed(resolved.error)
+            return ToolOutput.failed(resolved.error)
         path = resolved.value
 
         if not path.exists():
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(ToolErrorCode.NOT_FOUND, f"file not found: {args.path}")
             )
         if path.is_dir():
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(
                     ToolErrorCode.INVALID_ARGUMENTS,
                     f"{args.path} is a directory",
@@ -71,18 +71,18 @@ class ReadFile(Tool):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(ToolErrorCode.TOOL_CRASHED, f"cannot read {args.path}: {exc}")
             )
 
         lines = text.splitlines()
         if not lines:
-            return ToolResult.success(f"{args.path}: (empty file)")
+            return ToolOutput.success(f"{args.path}: (empty file)")
 
         start = max(1, args.start_line or 1)
         end = min(len(lines), args.end_line or len(lines))
         if start > end:
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(
                     ToolErrorCode.INVALID_ARGUMENTS,
                     f"start_line {start} is after end_line {end}",
@@ -94,4 +94,4 @@ class ReadFile(Tool):
         )
         content, truncated = truncate_bytes(body, self.spec.max_output_bytes)
         header = f"{args.path} (lines {start}-{end} of {len(lines)})"
-        return ToolResult.success(f"{header}\n{content}", truncated=truncated)
+        return ToolOutput.success(f"{header}\n{content}", truncated=truncated)

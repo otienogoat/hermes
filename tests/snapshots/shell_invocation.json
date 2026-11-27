@@ -1,0 +1,24 @@
+{
+  "arguments": [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "hermes-test.ps1"
+  ],
+  "script_suffix": ".ps1",
+  "temp_prefix": "hermes-",
+  "wrapper": {
+    "footer_lines": [
+      "if ($null -eq $LASTEXITCODE) { exit 0 }",
+      "exit $LASTEXITCODE"
+    ],
+    "header_lines": [
+      "$ErrorActionPreference = 'Continue'",
+      "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }",
+      "$OutputEncoding = [Console]::OutputEncoding",
+      "$ProgressPreference = 'SilentlyContinue'"
+    ]
+  }
+}

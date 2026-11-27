@@ -17,8 +17,8 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel
 
+from hermes.core.messages import ToolSchema
 from hermes.core.result import Err, Ok, Result
-from hermes.llm.types import ToolSchema
 from hermes.tools.base import Tool
 from hermes.tools.registry import registered
 from hermes.tools.spec import (

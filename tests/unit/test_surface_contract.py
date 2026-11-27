@@ -7,6 +7,7 @@ arrow is a mojibake character in the user's terminal (AGENTS.md §3).
 from __future__ import annotations
 
 import io
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -185,6 +186,34 @@ def test_surface_writes_text_deltas_without_a_newline() -> None:
     surface.render(event(TextDelta.create(text=" world", index=1)))
     surface.render(event(TextCompleted(text="hello world")))
     assert buffer.getvalue() == "hello world"
+
+
+def test_json_mode_emits_one_object_per_line_and_nothing_else() -> None:
+    captured, buffer = console()
+    surface = CliSurface(captured, interactive=False, output_json=True)
+    payloads = (
+        TextDelta.create(text="hi", index=0),
+        TextCompleted(text="hi"),
+        SAMPLES[EventType.SESSION_ENDED],
+    )
+    for payload in payloads:
+        surface.render(event(payload))
+
+    lines = buffer.getvalue().splitlines()
+    assert len(lines) == len(payloads)
+    decoded = [json.loads(line) for line in lines]
+    assert [item["type"] for item in decoded] == [payload.type.value for payload in payloads]
+    assert all("\x1b" not in line for line in lines)
+    assert all(set(item) == {"event_id", "session_id", "turn_id", "seq", "ts", "type", "payload"}
+               for item in decoded)
+
+
+async def test_json_surface_is_non_interactive() -> None:
+    surface = CliSurface(console()[0], interactive=False, output_json=True)
+    assert surface.interactive is False
+    denied = await surface.approve(SAMPLES[EventType.APPROVAL_REQUESTED])
+    assert denied is ApprovalOutcome.DENIED
+    assert await surface.ask("which?", ("a", "b")) is None
 
 
 def test_surface_finishes_a_partial_line_before_a_tool_event() -> None:

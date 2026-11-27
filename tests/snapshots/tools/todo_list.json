@@ -1,0 +1,41 @@
+{
+  "function": {
+    "description": "Keeps a short plan for the current session. Write it before a multi-step task and update it as steps finish; it is the only durable note the model sees every turn.",
+    "name": "todo_list",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "'read' returns the list; 'write' replaces it.",
+          "enum": [
+            "read",
+            "write"
+          ],
+          "type": "string"
+        },
+        "done": {
+          "default": null,
+          "description": "1-based indices to mark complete, applied after writing.",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "items": {
+          "default": null,
+          "description": "New items, most important first. Required for 'write'.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

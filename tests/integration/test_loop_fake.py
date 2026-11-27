@@ -12,6 +12,7 @@ from hermes.core.events import (
     AgentEvent,
     ApprovalRequested,
     Error,
+    Interrupted,
     SessionEnded,
     TextCompleted,
     ToolCallReady,
@@ -295,6 +296,57 @@ async def test_interrupt_before_a_turn_ends_the_loop(tmp_path: Path) -> None:
         "session.ended",
     ]
     assert only(events, SessionEnded)[0].payload.reason == StopReason.USER_INTERRUPT.value  # type: ignore[union-attr]
+
+
+async def test_signal_interrupt_is_labelled_signal(tmp_path: Path) -> None:
+    """Ctrl+C and `/stop` end the same way but must be distinguishable in the event log."""
+    harness = build_harness(tmp_path, [TurnScript(text="unused")])
+    await harness.loop.send("ses_test", "hello")
+    harness.loop.interrupt("ses_test", by="signal")
+    events = await harness.run("ses_test")
+
+    interrupted = only(events, Interrupted)
+    assert len(interrupted) == 1
+    assert interrupted[0].payload.by == "signal"  # type: ignore[union-attr]
+    assert only(events, SessionEnded)[0].payload.reason == StopReason.USER_INTERRUPT.value  # type: ignore[union-attr]
+
+
+async def test_parallel_results_ordered(tmp_path: Path) -> None:
+    """Even with several calls in one turn, terminal events follow request order (PLAN §5.5)."""
+    calls = (
+        ScriptedCall("todo_list", {"action": "write", "items": ["a"]}, call_id="cal_1"),
+        ScriptedCall("todo_list", {"action": "write", "items": ["b"]}, call_id="cal_2"),
+    )
+    script = [TurnScript(tool_calls=calls), TurnScript(text="done")]
+    harness = build_harness(tmp_path, script, approval=ApprovalPolicy(default="allow"))
+    events = await harness.send("go")
+
+    results = only(events, ToolResult)
+    assert [event.payload.call_id for event in results] == ["cal_1", "cal_2"]  # type: ignore[union-attr]
+
+
+async def test_tool_output_is_rendered(tmp_path: Path) -> None:
+    """Tool content is model-facing text, never a Python `repr` of a dict (PLAN §7.8)."""
+    (tmp_path / "a.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    script = [
+        TurnScript(
+            tool_calls=(
+                ScriptedCall("read_file", {"path": "a.txt"}, call_id="cal_1"),
+                ScriptedCall(
+                    "todo_list", {"action": "write", "items": ["plan"]}, call_id="cal_2"
+                ),
+            )
+        ),
+        TurnScript(text="done"),
+    ]
+    harness = build_harness(tmp_path, script, approval=ApprovalPolicy(default="allow"))
+    events = await harness.send("go")
+
+    results = only(events, ToolResult)
+    assert len(results) == 2
+    for result in results:
+        assert "{'" not in result.payload.content  # type: ignore[union-attr]
+    assert "     1\talpha" in results[0].payload.content  # type: ignore[union-attr]
 
 
 def one_call(events: list[AgentEvent], payload_type: type) -> list[AgentEvent]:

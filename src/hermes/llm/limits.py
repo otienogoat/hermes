@@ -6,9 +6,6 @@ from hermes.config.models import LLMProfile
 from hermes.core.errors import ConfigProblem
 from hermes.llm.transport import TransportCapabilities
 
-SCHEMA_SHARE = 0.20
-"""Tool schemas may consume at most this fraction of the effective context (§A0.2)."""
-
 
 def effective_context(profile: LLMProfile, caps: TransportCapabilities) -> int:
     return min(profile.context_window, caps.max_context)

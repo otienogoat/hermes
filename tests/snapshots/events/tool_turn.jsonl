@@ -1,0 +1,13 @@
+{"payload": {"config_hash": "test", "cwd": "<cwd>", "model": "fake/echo", "surface": "cli"}, "seq": 1, "type": "session.started"}
+{"payload": {"iteration": 1, "message_count": 2, "prompt_tokens_estimate": 648, "tool_count": 6}, "seq": 2, "type": "turn.started"}
+{"payload": {"arguments": {"action": "write", "items": ["a"]}, "call_id": "cal_1", "name": "todo_list", "parse_error": null, "raw_arguments": "{\"action\": \"write\", \"items\": [\"a\"]}"}, "seq": 3, "type": "model.tool_call_ready"}
+{"payload": {"cached_tokens": 0, "completion_tokens": 1, "cost_usd": null, "prompt_tokens": 254, "source": "provider"}, "seq": 4, "type": "budget.usage"}
+{"payload": {"finish_reason": "tool_calls", "output_tokens": 1}, "seq": 5, "type": "turn.finished"}
+{"payload": {"arguments_preview": "{'action': 'write', 'items': ['a']}", "call_id": "cal_1", "name": "todo_list"}, "seq": 6, "type": "tool.started"}
+{"payload": {"artifacts": [], "call_id": "cal_1", "content": "1. [ ] a\n\n1 remaining of 1.", "duration_ms": 0, "name": "todo_list", "ok": true, "truncated": false}, "seq": 7, "type": "tool.result"}
+{"payload": {"iteration": 2, "message_count": 4, "prompt_tokens_estimate": 692, "tool_count": 6}, "seq": 8, "type": "turn.started"}
+{"payload": {"index": 0, "text": "done"}, "seq": 9, "type": "model.text_delta"}
+{"payload": {"text": "done"}, "seq": 10, "type": "model.text_completed"}
+{"payload": {"cached_tokens": 0, "completion_tokens": 1, "cost_usd": null, "prompt_tokens": 267, "source": "provider"}, "seq": 11, "type": "budget.usage"}
+{"payload": {"finish_reason": "stop", "output_tokens": 1}, "seq": 12, "type": "turn.finished"}
+{"payload": {"duration_ms": 0, "iterations": 2, "reason": "completed", "total_tokens": 523}, "seq": 13, "type": "session.ended"}

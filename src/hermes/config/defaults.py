@@ -51,7 +51,7 @@ llm:
     jitter: 0.2
 
 agent:
-  max_iterations: 90
+  max_iterations: 30              # M1 default profile is a free tier: 429s are expected (§A0.9)
   max_total_tokens: 2000000
   max_wall_clock_s: 3600
   max_output_bytes: 4194304

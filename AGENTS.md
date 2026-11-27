@@ -11,7 +11,7 @@ shape, never for correctness).
 
 ## 1. Style Contract
 
-Thirteen rules. Each has a reason and a failure it prevents. Code snippets are **signatures**, not
+Fourteen rules. Each has a reason and a failure it prevents. Code snippets are **signatures**, not
 implementations: the shape is binding, the bodies are not.
 
 ### Rule 1 — Async generators for anything that produces a sequence over time
@@ -50,9 +50,12 @@ could see.
 
 ### Rule 3 — Provider-neutral types at every boundary above `llm/`
 
-`llm/types.py` defines `Message`, `ContentBlock`, `ChatRequest`, `StreamEvent`, `ToolSchema`. No
-`openai.*` object may appear in `agent/`, `tools/`, `context/`, or `surfaces/`. Provider types exist
-only inside `llm/openai_chat.py` and its subclasses.
+`core/messages.py` defines the conversation vocabulary — `Role`, `Message`, `ContentBlock` and its
+block variants, `ToolSchema` — because `context/`, `session/` and `tools/` must use it without
+importing `llm/`. `llm/types.py` defines only `ChatRequest`, `StreamEvent`, `StreamKind`,
+`UsageStats` and imports the rest from `core/`; it does not re-export them. No `openai.*` object may
+appear in `agent/`, `tools/`, `context/`, or `surfaces/`. Provider types exist only inside
+`llm/openai_chat.py` and its subclasses.
 
 ```python
 # allowed
@@ -80,7 +83,7 @@ class Tool(ABC):
     spec: ClassVar[ToolSpec]
     plugin: ClassVar[bool] = False
     @abstractmethod
-    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult: ...
+    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput: ...
 ```
 
 **Prevents:** registries that need an instance to answer "what is this?", which forces eager
@@ -120,7 +123,7 @@ class Err(Generic[E]):
 Result = Ok[T] | Err[E]
 
 def load_config(path: Path) -> Result[Config, ConfigProblem]: ...
-def resolve_path(self, ctx: ToolContext, raw: str) -> Result[Path, ToolFailure]: ...
+def resolve_path(self, raw: str, *, mode: Mode = "read") -> Result[Path, ToolFailure]: ...
 ```
 
 **Prevents:** `try: ... except Exception: pass` as the only error strategy, and tools that crash the
@@ -214,7 +217,21 @@ def render(self, event: AgentEvent) -> None: ...
 **Prevents:** a TUI rewrite being required to add an HTTP surface, and approval logic living in the
 CLI.
 
-### Rule 13 — Pinned stack
+### Rule 13 — Never shadow a builtin or stdlib name
+
+Never shadow a builtin or stdlib name. Where our domain name collides (e.g. `TimeoutError`), use a
+trailing underscore (`TimeoutError_`) and do not alias on import.
+
+```python
+class TimeoutError_(TransportError):    # not `TimeoutError`, not `TimeoutError as TE`
+    code = "timeout"
+    retryable = True
+```
+
+**Prevents:** `except TimeoutError:` in a module that also imports our `TimeoutError`, which silently
+catches the wrong exception; and the reader having to check every import to know which `X` this `X` is.
+
+### Rule 14 — Pinned stack
 
 | Concern | Choice |
 |---|---|
@@ -244,11 +261,11 @@ fails if it returns. When touching the preventing module, run its test first.
 |---|---|---|---|
 | 1 | Retry loop wraps the stream and can re-emit tokens after a partial success; `except` swallows the reason. | `llm/retry.py` + `llm/errors.py` — retry allowed only while `yielded == 0`; every error carries `status`, `retryable`, `request_id`. | `test_no_retry_after_first_token` |
 | 2 | `SessionState._messages: list = []` is an annotation with no assignment, so writes create a class attribute and state leaks across instances. | `session/state.py` — a dataclass with real fields and `field(default_factory=list)`; no class-level mutable defaults anywhere (`ruff` rule RUF012). | `test_state_does_not_share_messages` |
-| 3 | `tools/registry.py` calls an async registration function without `await`, so tools silently never register. | `tools/registry.py` — synchronous decorator writing a module-level dict; duplicate names raise at import. | `test_registry_registers_all_builtins` |
+| 3 | `tools/registry.py` calls an async registration function without `await`, so tools silently never register. | `tools/registry.py` — synchronous decorator writing a module-level dict; duplicate names raise at import. | `test_builtins_register_at_import` |
 | 4 | The model name is a literal in two files, so switching models breaks one path. | `config/models.py` — `LLMProfile.model`; nothing else may contain a model id (grep test). | `test_no_model_literals_outside_config` |
-| 5 | No path sandbox: a tool joins user input onto a root and opens it. | `tools/sandbox.py` — `RootedPathPolicy`, reachable only through `Tool.resolve_path`. | `test_no_direct_path_construction`, Windows case 10 |
+| 5 | No path sandbox: a tool joins user input onto a root and opens it. | `tools/sandbox.py` — `RootedPathPolicy`, reachable only through `ToolContext.resolve_path`. | `test_no_direct_path_construction`, Windows case 10 |
 | 6 | The loop ignores tool calls when `finish_reason` is unexpected, and never detects truncated tool JSON. | `llm/parse.py` + `agent/stop.py` — `TRUNCATED` and `INVALID_ARGUMENTS` are explicit outcomes; `TOOL_CALL_READY` always fires or a stop reason does. | `test_truncated_tool_call_is_reported` |
-| 7 | `tiktoken.encode()` re-runs on the entire prompt every turn. | `llm/tokens.py` — LRU-cached `count_cached()` in the base class; `context/tokens.py` re-exports only. | `test_counter_cache_hit_rate` |
+| 7 | `tiktoken.encode()` re-runs on the entire prompt every turn. | `core/tokens.py` — LRU-cached `count()` in the base class; `context/` consumes the ABC, never `llm/`. | `test_repeated_turn_reuses_every_entry` |
 
 Also banned, because they caused defects 1–7 and are cheap to forbid:
 
@@ -320,5 +337,5 @@ A change is done when all of these are true:
 4. Any new event type is added to `EventType`, has a payload class, a registry entry, and a render
    case in `CliSurface` (or a documented default).
 5. Any new config field has a default, a validation rule, and a line in `docs/PLAN.md`.
-6. No new dependency without a row in Rule 13's table.
+6. No new dependency without a row in Rule 14's table.
 7. If a decision contradicts `docs/PLAN.md`, the plan is updated in the same commit.

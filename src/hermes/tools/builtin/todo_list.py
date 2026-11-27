@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from hermes.tools.base import Tool, ToolContext
 from hermes.tools.registry import register
-from hermes.tools.spec import ToolErrorCode, ToolFailure, ToolResult, ToolSpec
+from hermes.tools.spec import ToolErrorCode, ToolFailure, ToolOutput, ToolSpec
 
 STATE_KEY = "todos"
 MAX_ITEMS = 50
@@ -51,22 +51,22 @@ class TodoList(Tool):
         tags=frozenset({"planning"}),
     )
 
-    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
+    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
         if not isinstance(args, TodoArgs):
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(ToolErrorCode.INVALID_ARGUMENTS, "expected TodoArgs")
             )
         current = _load(ctx)
         if args.action == "write":
             if args.items is None:
-                return ToolResult.failed(
+                return ToolOutput.failed(
                     ToolFailure(
                         ToolErrorCode.INVALID_ARGUMENTS,
                         "action 'write' requires items",
                     )
                 )
             if len(args.items) > MAX_ITEMS:
-                return ToolResult.failed(
+                return ToolOutput.failed(
                     ToolFailure(
                         ToolErrorCode.INVALID_ARGUMENTS,
                         f"at most {MAX_ITEMS} items",
@@ -78,7 +78,7 @@ class TodoList(Tool):
                 for index, text in enumerate(args.items, start=1)
             ]
             ctx.state[STATE_KEY] = current
-        return ToolResult.success(_render(current))
+        return ToolOutput.success(_render(current))
 
 
 def _load(ctx: ToolContext) -> list[dict[str, object]]:

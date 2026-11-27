@@ -10,12 +10,41 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from hermes.config.models import LLMProfile
-from hermes.llm.limits import SCHEMA_SHARE
-from hermes.llm.tokens import TokenCounter
+from hermes.core.messages import ToolSchema
+from hermes.core.tokens import TokenCounter
 from hermes.tools.baseline import BASELINE
 from hermes.tools.catalog import ToolCatalog
 from hermes.tools.presets import PRESETS, ToolPreset, rank
 from hermes.tools.spec import SchemaDetail
+
+SCHEMA_SHARE = 0.20
+"""Tool schemas may consume at most this fraction of the effective context (§A0.2).
+
+Defined here, not in `llm/limits.py`: the resolver is a tool-layer pure function and the layer map
+forbids `tools/` from importing `llm/` (PLAN.md §1.1).
+"""
+
+TOOL_CAPS: tuple[tuple[int, int], ...] = (
+    (8_192, 6),
+    (16_384, 10),
+    (32_768, 12),
+    (65_536, 16),
+    (131_072, 24),
+)
+"""Upper bounds on tool count by effective context window (§A0.2).
+
+Ordered ascending by window: the first entry whose window is at least the effective context wins.
+Above the last entry the cap is unlimited. A cap and the schema budget are independent: either can
+drop a tool, and the same reverse-preset order decides which one.
+"""
+
+
+def tool_cap(context_tokens: int) -> int | None:
+    """Max tools allowed at this context window, or `None` when unlimited (§A0.2)."""
+    for window, cap in TOOL_CAPS:
+        if context_tokens <= window:
+            return cap
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,15 +95,15 @@ class ToolsetResolver:
                 names.add(name)
 
         tokens = self._tokens(names)
+        cap = tool_cap(context_tokens)
         dropped: list[str] = []
-        while tokens > budget:
-            candidates = sorted(
-                (name for name in names if name not in BASELINE),
-                key=lambda name: (rank(name), -len(name)),
-            )
+        while tokens > budget or (cap is not None and len(names) > cap):
+            candidates = [name for name in names if name not in BASELINE]
             if not candidates:
                 break
-            victim = candidates[0]
+            # Lowest priority first: highest rank, then longest name, then name (a deterministic
+            # final tiebreak so set iteration order cannot change the snapshot).
+            victim = max(candidates, key=lambda name: (rank(name), len(name), name))
             names.discard(victim)
             dropped.append(victim)
             tokens = self._tokens(names)
@@ -87,6 +116,14 @@ class ToolsetResolver:
             budget_tokens=budget,
             over_budget=tokens > budget,
         )
+
+    def schemas(self, resolution: Resolution) -> tuple[ToolSchema, ...]:
+        """The schemas for a resolution, using the resolver's configured detail level.
+
+        The loop calls this instead of `catalog.specs()` so the detail policy (summary for small
+        windows, full otherwise) stays a tool-layer decision.
+        """
+        return self._catalog.specs(resolution.names, detail=self._detail)
 
     def _tokens(self, names: set[str]) -> int:
         return self._counter.count_tools(

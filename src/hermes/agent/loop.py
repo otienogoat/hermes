@@ -16,12 +16,13 @@ import asyncio
 import difflib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import ValidationError
 
 from hermes.agent.approval import ApprovalOutcome, ApprovalPolicy
-from hermes.agent.state import LoopPhase, PhaseMachine
 from hermes.agent.stop import Budget, StopReason, UsageTotals, should_stop
+from hermes.agent.turn_state import LoopPhase, PhaseMachine
 from hermes.config.models import AgentConfig, LLMProfile, ToolConfig
 from hermes.context.manager import ContextManager
 from hermes.core import ids
@@ -31,6 +32,7 @@ from hermes.core.events import (
     ApprovalRequested,
     ContextOverflow,
     EventPayload,
+    FinishReason,
     Interrupted,
     ReasoningDelta,
     SessionEnded,
@@ -53,23 +55,21 @@ from hermes.core.events import (
     ToolResult as ToolResultPayload,
 )
 from hermes.core.logging import Logger
+from hermes.core.messages import Message, TextBlock, ToolCallBlock, ToolResultBlock
+from hermes.core.receipts import ReceiptStore
 from hermes.core.text import one_line, truncate_bytes
 from hermes.llm.parse import ParsedCall, StreamAccumulator
 from hermes.llm.retry import RetryPolicy, retry_stream
 from hermes.llm.transport import Transport
-from hermes.llm.types import (
-    ChatRequest,
-    FinishReason,
-    Message,
-    TextBlock,
-    ToolCallBlock,
-    ToolResultBlock,
-)
+from hermes.llm.types import ChatRequest
 from hermes.session.store import EventLog, SessionMeta, SessionStore
 from hermes.tools.base import ToolContext
 from hermes.tools.catalog import ToolCatalog
+from hermes.tools.presets import ToolPreset
+from hermes.tools.resolver import ToolsetResolver
 from hermes.tools.sandbox import RootedPathPolicy
-from hermes.tools.spec import ToolErrorCode, ToolFailure, ToolResult
+from hermes.tools.spec import ApprovalKind, ToolErrorCode, ToolFailure, ToolOutput
+from hermes.tools.terminal.base import TerminalBackend
 
 ApprovalHandler = Callable[[ApprovalRequested], Awaitable[ApprovalOutcome]]
 ClarifyHandler = Callable[[str, tuple[str, ...]], Awaitable[str | None]]
@@ -92,6 +92,7 @@ class AgentLoop:
         profile: LLMProfile,
         catalog: ToolCatalog,
         context: ContextManager,
+        resolver: ToolsetResolver,
         sessions: SessionStore,
         events: EventLog,
         approval: ApprovalPolicy,
@@ -107,11 +108,13 @@ class AgentLoop:
         config_hash: str = "",
         approval_handler: ApprovalHandler | None = None,
         clarify_handler: ClarifyHandler | None = None,
+        receipts: ReceiptStore | None = None,
     ) -> None:
         self._transport = transport
         self._profile = profile
         self._catalog = catalog
         self._context = context
+        self._resolver = resolver
         self._sessions = sessions
         self._events = events
         self._approval = approval
@@ -127,8 +130,9 @@ class AgentLoop:
         self._config_hash = config_hash
         self._approval_handler = approval_handler
         self._clarify_handler = clarify_handler
+        self._receipts = receipts
         self._states: dict[str, dict[str, object]] = {}
-        self._interrupted: set[str] = set()
+        self._interrupted: dict[str, str] = {}
 
     # ------------------------------------------------------------------ commands
 
@@ -136,8 +140,25 @@ class AgentLoop:
         await self._ensure_session(session_id)
         await self._sessions.append_message(session_id, Message.user(text))
 
-    def interrupt(self, session_id: str) -> None:
-        self._interrupted.add(session_id)
+    def interrupt(self, session_id: str, *, by: Literal["user", "signal"] = "user") -> None:
+        """Request cancellation before the next phase boundary.
+
+        The reason travels with the request, not with the caller, so `INTERRUPTED(by=...)` is
+        accurate whether the user typed `/stop` or pressed Ctrl+C (PLAN.md §5.7).
+        """
+        self._interrupted[session_id] = by
+
+    async def close(self) -> None:
+        """Release per-session tool resources, chiefly background process trees.
+
+        `process_manage` keeps its backend in `ToolContext.state`; closing it here is what makes
+        `start` safe to expose to a model. Idempotent, so a CLI `finally` may call it twice.
+        """
+        for state in self._states.values():
+            for value in tuple(state.values()):
+                if isinstance(value, TerminalBackend):
+                    await value.close()
+        self._states.clear()
 
     # ------------------------------------------------------------------ the loop
 
@@ -173,9 +194,9 @@ class AgentLoop:
         while True:
             interrupted = session_id in self._interrupted
             if interrupted:
-                self._interrupted.discard(session_id)
+                by = self._interrupted.pop(session_id)
                 yield await self._emit(
-                    session_id, None, Interrupted(by="user", phase=machine.phase.value)
+                    session_id, None, Interrupted(by=by, phase=machine.phase.value)
                 )
                 yield await self._finish(
                     session_id, None, StopReason.USER_INTERRUPT, used, started_at
@@ -192,8 +213,16 @@ class AgentLoop:
 
             used = used.with_iteration()
             turn_id = ids.new_turn_id()
+            resolution = self._resolver.resolve(
+                preset=ToolPreset(self._config.preset),
+                profile=self._profile,
+                context_tokens=self._context_window,
+            )
             build = self._context.build(
-                messages=history, iteration=used.iterations, todos=self._todos(state)
+                messages=history,
+                iteration=used.iterations,
+                tools=self._resolver.schemas(resolution),
+                todos=self._todos(state),
             )
             if build.estimate_tokens > int(self._context_window * self._config.refuse_at):
                 yield await self._emit(
@@ -394,8 +423,11 @@ class AgentLoop:
     ) -> tuple[bool, tuple[AgentEvent, ...]]:
         """Decide and record; the events are returned so the caller can yield them."""
         entry = self._catalog.get(call.name)
-        kind = entry.spec.approval if entry is not None else "never"
-        decision = self._approval.resolve(name=call.name, kind=kind)
+        kind = entry.spec.approval if entry is not None else ApprovalKind.NEVER
+        subject = _approval_subject(
+            entry.spec.subject if entry is not None else None, call.arguments
+        )
+        decision = self._approval.resolve(name=call.name, kind=kind, subject=subject)
         events: tuple[AgentEvent, ...] = ()
         if decision == "allow":
             return True, ()
@@ -404,7 +436,7 @@ class AgentLoop:
                 call_id=call.call_id,
                 name=call.name,
                 reason="the tool can modify the system",
-                preview=one_line(str(dict(call.arguments))),
+                preview=one_line(subject if subject is not None else str(dict(call.arguments))),
                 options=("approve", "approve_always", "deny"),
             )
             requested = await self._emit(session_id, turn_id, payload)
@@ -483,11 +515,12 @@ class AgentLoop:
             config=self._tool_config,
             state=self._states.setdefault(session_id, {}),
             clarify=self._clarify_handler,
+            receipts=self._receipts,
         )
         started = self._clock.monotonic()
         try:
             async with asyncio.timeout(entry.spec.timeout_s):
-                result: ToolResult = await entry.tool.run(ctx, args)
+                result: ToolOutput = await entry.tool.run(ctx, args)
         except TimeoutError:
             return self._failed(
                 call,
@@ -622,3 +655,11 @@ def _terminal_reason(finish: FinishReason, text: str) -> StopReason:
     if not text.strip():
         return StopReason.EMPTY_RESPONSE
     return StopReason.COMPLETED
+
+
+def _approval_subject(field: str | None, arguments: Mapping[str, object]) -> str | None:
+    """The argument a policy rule matches on, e.g. `terminal`'s `command` (PLAN.md §5.6)."""
+    if field is None:
+        return None
+    value = arguments.get(field)
+    return value if isinstance(value, str) else None

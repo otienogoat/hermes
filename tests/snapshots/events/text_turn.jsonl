@@ -1,0 +1,9 @@
+{"payload": {"config_hash": "test", "cwd": "<cwd>", "model": "fake/echo", "surface": "cli"}, "seq": 1, "type": "session.started"}
+{"payload": {"iteration": 1, "message_count": 2, "prompt_tokens_estimate": 648, "tool_count": 6}, "seq": 2, "type": "turn.started"}
+{"payload": {"index": 0, "text": "hell"}, "seq": 3, "type": "model.text_delta"}
+{"payload": {"index": 1, "text": "o th"}, "seq": 4, "type": "model.text_delta"}
+{"payload": {"index": 2, "text": "ere"}, "seq": 5, "type": "model.text_delta"}
+{"payload": {"text": "hello there"}, "seq": 6, "type": "model.text_completed"}
+{"payload": {"cached_tokens": 0, "completion_tokens": 2, "cost_usd": null, "prompt_tokens": 254, "source": "provider"}, "seq": 7, "type": "budget.usage"}
+{"payload": {"finish_reason": "stop", "output_tokens": 2}, "seq": 8, "type": "turn.finished"}
+{"payload": {"duration_ms": 0, "iterations": 1, "reason": "completed", "total_tokens": 256}, "seq": 9, "type": "session.ended"}

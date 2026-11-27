@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from hermes.tools.base import Tool, ToolContext
 from hermes.tools.registry import register
-from hermes.tools.spec import ToolErrorCode, ToolFailure, ToolResult, ToolSpec
+from hermes.tools.spec import ToolErrorCode, ToolFailure, ToolOutput, ToolSpec
 
 
 class ClarifyArgs(BaseModel):
@@ -41,13 +41,13 @@ class Clarify(Tool):
         tags=frozenset({"control"}),
     )
 
-    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
+    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
         if not isinstance(args, ClarifyArgs):
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(ToolErrorCode.INVALID_ARGUMENTS, "expected ClarifyArgs")
             )
         if ctx.clarify is None:
-            return ToolResult.failed(
+            return ToolOutput.failed(
                 ToolFailure(
                     ToolErrorCode.NOT_INTERACTIVE,
                     "this surface cannot ask questions",
@@ -56,8 +56,8 @@ class Clarify(Tool):
             )
         answer = await ctx.clarify(args.question, tuple(args.options))
         if answer is None:
-            return ToolResult.success(
+            return ToolOutput.success(
                 "NO_ANSWER: the user did not answer. Proceed with your best judgement and say "
                 "which assumption you made."
             )
-        return ToolResult.success(f"USER_ANSWER: {answer.strip()}")
+        return ToolOutput.success(f"USER_ANSWER: {answer.strip()}")

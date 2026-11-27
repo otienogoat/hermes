@@ -1,0 +1,31 @@
+{
+  "function": {
+    "description": "Writes UTF-8 text to a path inside the project root, creating parent directories. An existing file is refused unless overwrite is true; prefer apply_patch for edits so the diff stays minimal. Line endings in content are preserved exactly.",
+    "name": "write_file",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "description": "Full file contents.",
+          "type": "string"
+        },
+        "overwrite": {
+          "default": false,
+          "description": "Replace the file if it already exists. Refused otherwise.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Path to write, relative to the project root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

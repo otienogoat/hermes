@@ -13,6 +13,8 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Literal
 
+from hermes.tools.spec import ApprovalKind
+
 Decision = Literal["allow", "deny", "ask"]
 
 
@@ -39,7 +41,7 @@ class ApprovalPolicy:
     rules: tuple[ApprovalRule, ...] = ()
     default: Decision = "ask"
 
-    def resolve(self, *, name: str, kind: str, subject: str | None = None) -> Decision:
+    def resolve(self, *, name: str, kind: ApprovalKind, subject: str | None = None) -> Decision:
         for rule in self.rules:
             if rule.tool not in (name, "*"):
                 continue
@@ -48,7 +50,7 @@ class ApprovalPolicy:
             ):
                 continue
             return rule.outcome
-        if kind == "never":
+        if kind == ApprovalKind.NEVER:
             return "allow"
         return self.default
 

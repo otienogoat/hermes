@@ -16,7 +16,7 @@ from hermes.tools.catalog import (
     _validate,
 )
 from hermes.tools.registry import register, registered
-from hermes.tools.spec import Availability, ToolResult, ToolSpec
+from hermes.tools.spec import Availability, ToolOutput, ToolSpec
 
 
 class DemoArgs(BaseModel):
@@ -53,14 +53,14 @@ def test_duplicate_registration_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     class First(Tool):
         spec = demo_spec("duplicate_probe")
 
-        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
-            return ToolResult.success("first")
+        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
+            return ToolOutput.success("first")
 
     class Second(Tool):
         spec = demo_spec("duplicate_probe")
 
-        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
-            return ToolResult.success("second")
+        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
+            return ToolOutput.success("second")
 
     register(First)
     with pytest.raises(DuplicateToolError):
@@ -143,8 +143,8 @@ def test_validate_rejects_a_loose_parameters_model() -> None:
     class Bad(Tool):
         spec = ToolSpec(name="bad_tool", summary="s", description="d", parameters=Loose)
 
-        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
-            return ToolResult.success("")
+        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
+            return ToolOutput.success("")
 
     problems = _validate(Bad.spec, Bad)
     assert [problem.code for problem in problems] == ["invalid_tool"]
@@ -155,8 +155,8 @@ def test_validate_accepts_a_well_formed_tool() -> None:
     class Good(Tool):
         spec = demo_spec("good_tool")
 
-        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
-            return ToolResult.success("")
+        async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
+            return ToolOutput.success("")
 
     assert _validate(Good.spec, Good) == []
 

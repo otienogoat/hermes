@@ -15,8 +15,8 @@ from hermes.tools.base import Tool, ToolContext
 from hermes.tools.baseline import BASELINE
 from hermes.tools.catalog import CatalogEntry, ToolCatalog
 from hermes.tools.presets import PRESETS, ToolPreset, rank
-from hermes.tools.resolver import ToolsetResolver
-from hermes.tools.spec import Availability, ToolResult, ToolSpec
+from hermes.tools.resolver import ToolsetResolver, tool_cap
+from hermes.tools.spec import Availability, ToolOutput, ToolSpec
 from tests.helpers import discover
 
 
@@ -29,8 +29,8 @@ class TinyArgs(BaseModel):
 class StubTool(Tool):
     spec = ToolSpec(name="stub_tool", summary="s", description="d", parameters=TinyArgs)
 
-    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolResult:
-        return ToolResult.success("")
+    async def run(self, ctx: ToolContext, args: BaseModel) -> ToolOutput:
+        return ToolOutput.success("")
 
 
 def synthetic_catalog(names: tuple[str, ...] | frozenset[str]) -> ToolCatalog:
@@ -88,7 +88,7 @@ def test_tools_not_in_the_catalog_are_absent_but_not_fatal() -> None:
         profile=default_config().profile("fake"),
         context_tokens=100_000,
     )
-    assert "terminal" not in resolution.names
+    assert "web_fetch" not in resolution.names  # M4, not shipped yet
     assert "read_file" in resolution.names
 
 
@@ -140,6 +140,20 @@ def test_dropped_tools_are_the_least_essential() -> None:
     )
     assert rank(squeezed.dropped[0]) >= rank("read_file")
     assert squeezed.dropped[0] not in BASELINE
+    # Priority is full > coding_plus > coding > minimal_plus > minimal (§7.4).
+    priorities = [(rank(name), len(name), name) for name in squeezed.dropped]
+    assert priorities == sorted(priorities, reverse=True)
+
+
+def test_resolver_is_pure() -> None:
+    catalog = discover()
+    first = ToolsetResolver(catalog, HeuristicCounter()).resolve(
+        preset=ToolPreset.CODING, profile=default_config().profile("fake"), context_tokens=8_192
+    )
+    second = ToolsetResolver(catalog, HeuristicCounter()).resolve(
+        preset=ToolPreset.CODING, profile=default_config().profile("fake"), context_tokens=8_192
+    )
+    assert first == second
 
 
 def test_baseline_only_over_budget_is_flagged_not_dropped() -> None:
@@ -157,6 +171,33 @@ def test_rank_ordinality() -> None:
     assert rank("read_file") == 0
     assert rank("web_search") == 3
     assert rank("not_a_tool") == 5
+
+
+def test_tool_cap_table_boundaries() -> None:
+    assert tool_cap(8_192) == 6
+    assert tool_cap(8_193) == 10
+    assert tool_cap(16_384) == 10
+    assert tool_cap(16_385) == 12
+    assert tool_cap(32_768) == 12
+    assert tool_cap(32_769) == 16
+    assert tool_cap(65_536) == 16
+    assert tool_cap(131_072) == 24
+    assert tool_cap(131_073) is None
+
+
+def test_cap_drops_lowest_rank_and_keeps_baseline() -> None:
+    profile = default_config().profile("fake")
+    catalog = synthetic_catalog(BASELINE | PRESETS[ToolPreset.CODING])
+    resolution = ToolsetResolver(catalog, HeuristicCounter(), schema_share=1.0).resolve(
+        preset=ToolPreset.CODING,
+        profile=profile,
+        context_tokens=8_192,
+    )
+    assert len(resolution.names) == 6
+    assert set(resolution.names) >= BASELINE
+    assert len(resolution.dropped) == len(PRESETS[ToolPreset.CODING] | BASELINE) - 6
+    assert resolution.dropped[0] not in BASELINE
+    assert not resolution.over_budget
 
 
 def test_unavailable_tools_are_excluded() -> None:

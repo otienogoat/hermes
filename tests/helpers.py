@@ -13,18 +13,20 @@ from pathlib import Path
 from hermes.agent.approval import ApprovalPolicy
 from hermes.agent.loop import AgentLoop, ApprovalHandler, ClarifyHandler
 from hermes.agent.stop import Budget
-from hermes.config.defaults import default_config
-from hermes.config.models import Config, LLMProfile
+from hermes.config.defaults import DEFAULT_CONFIG_YAML, default_config
+from hermes.config.models import Config, LLMProfile, SessionConfig, ToolConfig
 from hermes.context.manager import ContextManager
 from hermes.context.prompt import SystemPromptBuilder
 from hermes.core.clock import FakeClock
 from hermes.core.events import AgentEvent
 from hermes.core.logging import NullLogger
+from hermes.core.receipts import ReceiptStore
 from hermes.core.result import Err, Ok, Result
 from hermes.llm.fake import FakeTransport, TurnScript
 from hermes.llm.retry import RetryPolicy
 from hermes.llm.tokens import HeuristicCounter
 from hermes.session.store import InMemoryEventLog, InMemorySessionStore
+from hermes.tools.base import ToolContext
 from hermes.tools.catalog import FakeProbe, ToolCatalog
 from hermes.tools.resolver import ToolsetResolver
 from hermes.tools.sandbox import RootedPathPolicy
@@ -41,10 +43,54 @@ def expect_err(result: Result[object, object]) -> object:
     return result.error
 
 
+def config_for(tmp_path: Path) -> Config:
+    """The default config with its session database inside `tmp_path`.
+
+    `build()` opens SQLite now, so a test that passed `default_config()` would write to
+    `~/.hermes/hermes.db`. Every direct `build()` call uses this instead.
+    """
+    return default_config().model_copy(
+        update={"session": SessionConfig(db_path=tmp_path / "hermes.db")}
+    )
+
+
+def config_yaml(tmp_path: Path) -> str:
+    """The shipped config text with `session.db_path` redirected into `tmp_path`."""
+    db_path = (tmp_path / "hermes.db").as_posix()
+    return DEFAULT_CONFIG_YAML.replace(
+        'db_path: "~/.hermes/hermes.db"', f'db_path: "{db_path}"'
+    )
+
+
 def discover(probe: FakeProbe | None = None) -> ToolCatalog:
-    catalog = expect_ok(ToolCatalog.discover(probe or FakeProbe()))
+    # The fake probe claims the two baseline shells so `terminal` is available in every harness;
+    # tests that care about availability pass their own probe.
+    catalog = expect_ok(
+        ToolCatalog.discover(probe or FakeProbe(binaries=("powershell", "bash")))
+    )
     assert isinstance(catalog, ToolCatalog)
     return catalog
+
+
+def tool_context(
+    root: Path,
+    *,
+    config: ToolConfig | None = None,
+    session_id: str = "ses_test",
+    receipts: ReceiptStore | None = None,
+) -> ToolContext:
+    """A `ToolContext` for a tool unit test: temporary root, fake clock, no logger."""
+    return ToolContext(
+        cwd=root,
+        sandbox=RootedPathPolicy(root),
+        session_id=session_id,
+        turn_id="trn_test",
+        call_id="cal_test",
+        logger=NullLogger(),
+        clock=FakeClock(),
+        config=config or ToolConfig(),
+        receipts=receipts,
+    )
 
 
 @dataclass
@@ -92,14 +138,9 @@ def build_harness(
     resolver = ToolsetResolver(catalog, counter, detail=detail)
     clock = FakeClock()
     context = ContextManager(
-        catalog=catalog,
-        resolver=resolver,
         counter=counter,
         prompt=SystemPromptBuilder(),
-        profile=chosen,
-        context_window=chosen.context_window,
         cwd=root,
-        config=cfg.agent,
         clock=clock,
         shell="powershell",
     )
@@ -111,6 +152,7 @@ def build_harness(
         profile=chosen,
         catalog=catalog,
         context=context,
+        resolver=resolver,
         sessions=sessions,
         events=events,
         approval=approval or ApprovalPolicy(default="deny"),

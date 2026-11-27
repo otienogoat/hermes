@@ -3,9 +3,14 @@
 A local-first autonomous coding agent. One event-driven loop, tools declared as data, durable
 sessions, and surfaces that only render. Built in the spirit of Hermes, deliberately smaller.
 
-**Status: M1 complete — offline event pipeline.** Config, the typed event model, the agent loop, the
-three tools, and the CLI all run today over a fake transport, so the event model can be reviewed
-before any network code exists. The OpenRouter transport is the next milestone.
+**Status: M2 complete — editing and execution.** M1 shipped config, the typed event model, the
+agent loop, the CLI, the OpenRouter/OpenAI transports, and the Windows terminal *backend*. M2 adds
+`write_file`, `apply_patch`, `list_dir`, `search_files` (rg when present, Python otherwise), the
+`terminal` tool over the PowerShell 5.1 backend, `process_manage`, approval rules for destructive
+actions, and a durable SQLite store for sessions, messages, events, and bounded process receipts.
+`pytest -m "not live and not slow"` is green; `pytest -m live` makes one real tool call when `.env`
+holds a key, and skips cleanly when it does not. `tests/integration/test_m2_acceptance.py` drives the
+milestone criterion: a failing test is patched and re-run until it exits 0, unattended.
 
 ## Read these first
 
@@ -39,26 +44,31 @@ hermes/
 └── tests/                     # unit / integration / e2e / snapshots; `live` is opt-in
 ```
 
-Everything except `memory/` and the network transports exists; those are created by the milestone
-that needs them (see `docs/PLAN.md` §2 and §12).
+Everything except `memory/`, the M3+ tools (`memory`, `session_search`), `web_fetch`, and the HTTP
+surface exists; those are created by the milestone that needs them (see `docs/PLAN.md` §2 and §12).
 
 ## What runs today
 
 ```powershell
 hermes init --path config.yaml   # write the documented config interface
-hermes doctor                    # config, profile, tools, sandbox, platform — no model call
+hermes doctor                    # shell + version, code page, long paths, rg, DB, tokenizer, preset
+hermes tools                     # the catalogue the model sees; --schema NAME for one JSON Schema
 hermes chat --profile fake -m "hello"
+hermes chat -m "read the README" --json   # one AgentEvent per line, non-interactive
 ```
 
 `chat --profile fake` streams `session.started` … `session.ended` through the real loop with the real
 tools; only the model is scripted. `--message` runs one turn and exits, without it the CLI is a REPL.
-`doctor` exits non-zero when a check fails, which is what CI should call.
+`--json` requires `--message` and never prompts: approval is denied and clarify is unanswered.
+`doctor` and `tools` never call a model, and `doctor` exits non-zero when a check fails.
 
 ## Next
 
-`llm/openai_chat.py` and `llm/openrouter.py` behind the same `Transport` ABC, then one `-m live`
-test against `cohere/north-mini-code:free`. The Windows terminal backend (`tools/terminal/`) follows
-immediately after: it is the tool most likely to be wrong on this machine.
+M3 makes sessions remember: a `MemoryStore` whose SQLite rows are the source of truth, `MEMORY.md` /
+`USER.md` / `SOUL.md` as reproducible projections, `session_search` over FTS5, and `hermes replay` to
+feed a stored event log back through the CLI surface. M2's remaining gap is environmental, not code:
+`rg` and Docker are absent on this machine, so `search_files` runs its Python backend and
+`hermes doctor` reports the gap.
 
 ## Development
 

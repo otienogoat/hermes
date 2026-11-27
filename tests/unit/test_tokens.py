@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from hermes.core.messages import Message, TextBlock, ToolCallBlock, ToolResultBlock, ToolSchema
 from hermes.llm.tokens import HeuristicCounter, TiktokenCounter, build_counter
-from hermes.llm.types import Message, TextBlock, ToolCallBlock, ToolResultBlock, ToolSchema
 
 
 def test_empty_text_counts_zero() -> None:

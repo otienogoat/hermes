@@ -1,0 +1,34 @@
+{
+  "function": {
+    "description": "Runs one command to completion in the project root (or a subdirectory) and returns stdout, stderr, and exit_code as explicit markers. A non-zero exit is a normal result, not an error. Use process_manage for long-running commands. The whole process tree is killed when timeout_s elapses.",
+    "name": "terminal",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Command line to run in the selected shell.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "cwd": {
+          "default": ".",
+          "description": "Working directory, relative to the project root.",
+          "type": "string"
+        },
+        "timeout_s": {
+          "default": 30.0,
+          "description": "Seconds before the whole process tree is killed.",
+          "maximum": 110.0,
+          "minimum": 1.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

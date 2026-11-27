@@ -8,14 +8,19 @@ system is assembled (AGENTS.md Rule 7).
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import json
+import os
 import platform
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from hermes.agent.approval import ApprovalOutcome, ApprovalPolicy
@@ -34,17 +39,27 @@ from hermes.core.logging import Logger, configure_logging, get_logger
 from hermes.core.result import Err, Ok, Result
 from hermes.llm.fake import FakeTransport
 from hermes.llm.limits import effective_context, effective_max_output, validate_profile
+from hermes.llm.openai_chat import OpenAIChatTransport
+from hermes.llm.openrouter import OpenRouterTransport
 from hermes.llm.retry import RetryPolicy
 from hermes.llm.tokens import build_counter
 from hermes.llm.transport import Transport
-from hermes.session.store import InMemoryEventLog, InMemorySessionStore
+from hermes.session.sqlite import SessionStoreError, SqliteSessionStore
 from hermes.surfaces.cli.surface import CliSurface
 from hermes.tools.catalog import SystemProbe, ToolCatalog
 from hermes.tools.resolver import ToolsetResolver
 from hermes.tools.sandbox import RootedPathPolicy, policy_problems
 from hermes.tools.spec import SchemaDetail
+from hermes.tools.terminal.local import probe_shell_version
 
 FAKE_REPLY = "(fake transport) The offline event pipeline is connected; no model call was made."
+
+# Exit codes are part of the contract (PLAN.md §5.7): a script distinguishes "you asked wrong" from
+# "the run failed" from "a human interrupted", so they cannot be inlined as literals at call sites.
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
+EXIT_INTERRUPTED = 130
 
 
 def project_root(cwd: Path) -> Path:
@@ -60,28 +75,81 @@ class Runtime:
     profile: LLMProfile
     context_window: int
     session_id: str
+    store: SqliteSessionStore
+
+    async def close(self) -> None:
+        """Release the loop's process trees, then the database connection (Rule 9)."""
+        try:
+            await self.loop.close()
+        finally:
+            await self.store.close()
 
 
-def make_transport(profile: LLMProfile) -> Result[Transport, BuildProblem]:
+def make_transport(
+    profile: LLMProfile, *, api_key: str = "", timeout_s: float = 120.0
+) -> Result[Transport, BuildProblem]:
     """Build the transport for a profile.
 
-    M1 ships the fake transport only, on purpose: the event model is reviewable without a network
-    call. Every other transport fails here with an explicit code instead of silently degrading.
+    The API key is passed in; this function never reads the environment (Rule 8). The fake
+    transport keeps `hermes chat --profile fake` and the tests offline.
     """
     match profile.transport:
         case "fake":
             return Ok(FakeTransport((), default_text=FAKE_REPLY))
+        case "openrouter":
+            return Ok(
+                OpenRouterTransport(
+                    api_key=api_key,
+                    model=profile.model,
+                    base_url=profile.base_url,
+                    timeout_s=timeout_s,
+                )
+            )
+        case "openai":
+            return Ok(
+                OpenAIChatTransport(
+                    api_key=api_key,
+                    model=profile.model,
+                    base_url=profile.base_url,
+                    timeout_s=timeout_s,
+                )
+            )
         case _:
             return Err(
                 BuildProblem(
                     code="transport_not_implemented",
                     message=(
-                        f"the {profile.transport!r} transport is not built yet; M1 ships the fake "
-                        "transport so the event pipeline can be reviewed first"
+                        f"the {profile.transport!r} transport is not built yet; use "
+                        "`openrouter`, `openai`, or `fake`"
                     ),
-                    hint="run `hermes chat --profile fake`, or wait for the transport commit",
+                    hint="run `hermes chat --profile fake` for the offline pipeline",
                 )
             )
+
+
+def discover_catalog(
+    config: Config, *, no_plugins: bool = False
+) -> Result[ToolCatalog, BuildProblem]:
+    """One discovery path for `chat`, `doctor`, and `tools` (AGENTS.md Rule 7).
+
+    Discovery is synchronous and side-effect-free beyond `shutil.which` probes, so every command can
+    call it without a second wiring path that could disagree about plugin policy.
+    """
+    result = ToolCatalog.discover(
+        SystemProbe(environment()),
+        plugin_allowlist=() if no_plugins else config.plugins.allow,
+        no_plugins=no_plugins or config.plugins.no_plugins,
+        plugin_dirs=config.plugins.dirs,
+    )
+    if isinstance(result, Err):
+        return Err(
+            BuildProblem(
+                code="tool_catalog_invalid",
+                message=result.error.render(),
+                hint="a builtin tool spec is malformed; this is a bug, not a config error",
+            )
+        )
+    return Ok(result.value)
 
 
 async def build(
@@ -93,6 +161,7 @@ async def build(
     no_plugins: bool = False,
     session_id: str | None = None,
     clock: Clock | None = None,
+    output_json: bool | None = None,
 ) -> Result[Runtime, BuildProblem]:
     profile_key = profile_name or config.llm.default_profile
     chosen = config.llm.profiles.get(profile_key)
@@ -105,7 +174,18 @@ async def build(
             )
         )
 
-    transport_result = make_transport(chosen)
+    key_result = api_key_for(chosen)
+    if isinstance(key_result, Err):
+        return Err(
+            BuildProblem(
+                code=key_result.error.code,
+                message=key_result.error.message,
+                hint=key_result.error.hint,
+            )
+        )
+    transport_result = make_transport(
+        chosen, api_key=key_result.value, timeout_s=config.agent.request_timeout_s
+    )
     if isinstance(transport_result, Err):
         return Err(transport_result.error)
     transport = transport_result.value
@@ -120,20 +200,9 @@ async def build(
             )
         )
 
-    catalog_result = ToolCatalog.discover(
-        SystemProbe(environment()),
-        plugin_allowlist=() if no_plugins else config.plugins.allow,
-        no_plugins=no_plugins or config.plugins.no_plugins,
-        plugin_dirs=config.plugins.dirs,
-    )
+    catalog_result = discover_catalog(config, no_plugins=no_plugins)
     if isinstance(catalog_result, Err):
-        return Err(
-            BuildProblem(
-                code="tool_catalog_invalid",
-                message=catalog_result.error.render(),
-                hint="a builtin tool spec is malformed; this is a bug, not a config error",
-            )
-        )
+        return Err(catalog_result.error)
     catalog = catalog_result.value
 
     root = project_root(cwd)
@@ -149,25 +218,34 @@ async def build(
         )
 
     clock = clock or SystemClock()
+    store = SqliteSessionStore(config.session.db_path.expanduser(), clock=clock)
+    try:
+        await store.start()
+    except SessionStoreError as exc:
+        return Err(
+            BuildProblem(
+                code="session_store_unavailable",
+                message=f"cannot open session database {config.session.db_path}: {exc}",
+                hint="check session.db_path in config.yaml and that the directory is writable",
+            )
+        )
     counter = build_counter(chosen.tokenizer)
     window = effective_context(chosen, transport.capabilities)
     detail: SchemaDetail = "full" if window >= 16_000 else "summary"
+    resolver = ToolsetResolver(catalog, counter, schema_share=0.2, detail=detail)
     context = ContextManager(
-        catalog=catalog,
-        resolver=ToolsetResolver(catalog, counter, schema_share=0.2, detail=detail),
         counter=counter,
         prompt=SystemPromptBuilder(),
-        profile=chosen,
-        context_window=window,
         cwd=root,
-        config=config.agent,
         clock=clock,
         shell=config.tools.shell,
     )
 
+    emit_json = config.surface.json_output if output_json is None else output_json
     surface = CliSurface(
         show_reasoning=config.surface.show_reasoning,
-        interactive=interactive,
+        interactive=interactive and not emit_json,
+        output_json=emit_json,
     )
     logger: Logger = get_logger("agent")
     loop = AgentLoop(
@@ -175,8 +253,9 @@ async def build(
         profile=chosen,
         catalog=catalog,
         context=context,
-        sessions=InMemorySessionStore(),
-        events=InMemoryEventLog(clock=clock),
+        resolver=resolver,
+        sessions=store,
+        events=store,
         approval=ApprovalPolicy(default="ask" if interactive else "deny"),
         budget=Budget.from_config(config.agent),
         clock=clock,
@@ -195,6 +274,7 @@ async def build(
         config_hash=config.config_hash(),
         approval_handler=approval_handler_for(surface),
         clarify_handler=clarify_handler_for(surface),
+        receipts=store,
     )
 
     return Ok(
@@ -205,6 +285,7 @@ async def build(
             profile=chosen,
             context_window=window,
             session_id=session_id or ids.new_session_id(),
+            store=store,
         )
     )
 
@@ -250,6 +331,7 @@ def main(log_level: str) -> None:
 @click.option("--message", "-m", default=None, help="One prompt, then exit.")
 @click.option("--session", "session_id", default=None, help="Resume an existing session id.")
 @click.option("--no-plugins", is_flag=True, help="Ignore plugins.allow for this run.")
+@click.option("--json", "output_json", is_flag=True, help="Emit one JSON event per line.")
 @click.option("--cwd", "cwd", type=click.Path(path_type=Path), default=None)
 def chat(
     config_path: Path | None,
@@ -257,19 +339,26 @@ def chat(
     message: str | None,
     session_id: str | None,
     no_plugins: bool,
+    output_json: bool,
     cwd: Path | None,
 ) -> None:
     """Talk to the agent in the terminal."""
-    code = asyncio.run(
-        _chat(
-            config_path=config_path,
-            profile_name=profile_name,
-            message=message,
-            session_id=session_id,
-            no_plugins=no_plugins,
-            cwd=cwd or Path.cwd(),
+    try:
+        code = asyncio.run(
+            _chat(
+                config_path=config_path,
+                profile_name=profile_name,
+                message=message,
+                session_id=session_id,
+                no_plugins=no_plugins,
+                output_json=output_json,
+                cwd=cwd or Path.cwd(),
+            )
         )
-    )
+    except KeyboardInterrupt:
+        # Backstop: `_chat` converts Ctrl+C inside a turn; one arriving between awaits still has
+        # to map to the documented code instead of a traceback (PLAN.md §5.7).
+        code = EXIT_INTERRUPTED
     raise SystemExit(code)
 
 
@@ -280,13 +369,17 @@ async def _chat(
     message: str | None,
     session_id: str | None,
     no_plugins: bool,
+    output_json: bool,
     cwd: Path,
 ) -> int:
     console = Console()
+    if output_json and message is None:
+        click.echo("--json requires --message; the JSON surface is non-interactive", err=True)
+        return EXIT_USAGE
     config_result = load_config(config_path)
     if isinstance(config_result, Err):
         console.print(f"[red]{config_result.error.render()}[/]")
-        return 2
+        return EXIT_FAILURE
 
     built = await build(
         config_result.value,
@@ -295,34 +388,56 @@ async def _chat(
         interactive=message is None,
         no_plugins=no_plugins,
         session_id=session_id,
+        output_json=output_json or None,
     )
     if isinstance(built, Err):
         console.print(f"[red]{built.error.render()}[/]")
-        return 2
+        return EXIT_FAILURE
     runtime = built.value
 
-    if message is not None:
-        await runtime.loop.send(runtime.session_id, message)
-        await _drain(runtime)
-        return 0
+    try:
+        if message is not None:
+            await runtime.loop.send(runtime.session_id, message)
+            return await _drain_or_interrupt(runtime, console)
 
-    console.print("[dim]Type a message. `/exit` quits. Approval prompts answer y / n / a.[/]")
-    while True:
-        try:
-            text = console.input("[bold]you[/] ").strip()
-        except (EOFError, KeyboardInterrupt):
-            console.print()
-            return 0
-        if not text:
-            continue
-        if text in {"/exit", "/quit", "exit", "quit"}:
-            return 0
-        await runtime.loop.send(runtime.session_id, text)
-        try:
-            await _drain(runtime)
-        except KeyboardInterrupt:
-            runtime.loop.interrupt(runtime.session_id)
-            console.print("[yellow]interrupted[/]")
+        console.print("[dim]Type a message. `/exit` quits. Approval prompts answer y / n / a.[/]")
+        while True:
+            try:
+                text = console.input("[bold]you[/] ").strip()
+            except EOFError:
+                console.print()
+                return 0
+            except KeyboardInterrupt:
+                console.print()
+                return EXIT_INTERRUPTED
+            if not text:
+                continue
+            if text in {"/exit", "/quit", "exit", "quit"}:
+                return 0
+            await runtime.loop.send(runtime.session_id, text)
+            code = await _drain_or_interrupt(runtime, console)
+            if code != 0:
+                return code
+    finally:
+        # Kill any background process tree a `process_manage` call left behind, then close SQLite
+        # (Rule 9). `close()` is idempotent, so a double call is harmless.
+        await runtime.close()
+
+
+async def _drain_or_interrupt(runtime: Runtime, console: Console) -> int:
+    """Render one turn; Ctrl+C becomes `INTERRUPTED(by="signal")` plus exit 130 (PLAN.md §5.7).
+
+    The second drain matters: the loop persists the terminal events when it next runs, so aborting
+    here would leave a session whose last event is a half-streamed delta.
+    """
+    try:
+        await _drain(runtime)
+    except KeyboardInterrupt:
+        console.print()
+        runtime.loop.interrupt(runtime.session_id, by="signal")
+        await _drain(runtime)
+        return EXIT_INTERRUPTED
+    return 0
 
 
 async def _drain(runtime: Runtime) -> None:
@@ -350,7 +465,7 @@ def _doctor(config_path: Path | None, profile_name: str | None, cwd: Path) -> in
     if isinstance(config_result, Err):
         table.add_row("config", f"[red]{config_result.error.render()}[/]")
         console.print(table)
-        return 1
+        return EXIT_FAILURE
     config = config_result.value
     table.add_row("config", "[green]ok[/]")
 
@@ -358,7 +473,7 @@ def _doctor(config_path: Path | None, profile_name: str | None, cwd: Path) -> in
     if chosen is None:
         table.add_row("profile", f"[red]unknown: {profile_name}[/]")
         console.print(table)
-        return 1
+        return EXIT_FAILURE
 
     transport_result = make_transport(chosen)
     caps = None
@@ -383,28 +498,91 @@ def _doctor(config_path: Path | None, profile_name: str | None, cwd: Path) -> in
 
     if chosen.api_key_env is not None:
         key = api_key_for(chosen)
-        table.add_row(
-            "api key",
-            "[green]set[/]" if isinstance(key, Ok) else f"[yellow]{key.error.message}[/]",
-        )
+        if isinstance(key, Ok):
+            table.add_row("api key", f"[green]set[/] ({escape(chosen.api_key_env)})")
+        else:
+            table.add_row(
+                "api key",
+                f"[yellow]{escape(key.error.message)}[/] "
+                f"· fix: add {escape(chosen.api_key_env)}=... to .env",
+            )
 
-    catalog_result = ToolCatalog.discover(
-        SystemProbe(environment()),
-        plugin_allowlist=config.plugins.allow,
-        no_plugins=config.plugins.no_plugins,
-        plugin_dirs=config.plugins.dirs,
-    )
+    catalog_result = discover_catalog(config)
     if isinstance(catalog_result, Err):
-        table.add_row("tools", f"[red]{catalog_result.error.render()}[/]")
+        table.add_row("tools", f"[red]{escape(catalog_result.error.render())}[/]")
         problems += 1
     else:
         available = catalog_result.value.available()
         names = ", ".join(entry.spec.name for entry in available) or "(none)"
-        table.add_row("tools", f"[green]{len(available)}[/] available: {names}")
+        table.add_row("tools", f"[green]{len(available)}[/] available: {escape(names)}")
 
+    shell = _shell_path(config)
+    if shell is None:
+        table.add_row(
+            "shell",
+            f"[red]{escape(config.tools.shell)} not found on PATH[/] "
+            "· fix: install PowerShell 5.1 (powershell.exe is in System32 on Windows)",
+        )
+        problems += 1
+    else:
+        version = probe_shell_version(shell) if os.name == "nt" else None
+        detail = f"[green]{escape(str(shell))}[/]"
+        table.add_row("shell", detail + (f" · {escape(version)}" if version else ""))
+
+    page = _console_code_page()
+    if page is None:
+        table.add_row("code page", "[dim]no console attached[/]")
+    else:
+        note = "" if page == 65001 else " · child output is decoded as UTF-8"
+        table.add_row("code page", f"{page}{note}")
+
+    long_paths = _long_paths_enabled()
+    if long_paths is None:
+        table.add_row("long paths", "[dim]unknown[/]")
+    elif long_paths:
+        table.add_row("long paths", "[green]enabled[/]")
+    else:
+        table.add_row(
+            "long paths",
+            "[yellow]disabled[/] · paths at 260 characters are refused with path_too_long",
+        )
+
+    rg = shutil.which("rg")
+    if rg is None:
+        table.add_row(
+            "ripgrep",
+            "[yellow]missing[/] · fix: winget install --id BurntSushi.ripgrep.MSVC -e "
+            "· search_files falls back to Python",
+        )
+    else:
+        version = _binary_version(Path(rg))
+        table.add_row(
+            "ripgrep", f"[green]{escape(rg)}[/]" + (f" · {escape(version)}" if version else "")
+        )
+
+    for optional in ("ssh", "docker"):
+        found = shutil.which(optional)
+        detail = f"[green]{escape(found)}[/]" if found else "[dim]absent (needed in M5)[/]"
+        table.add_row(optional, detail)
+
+    db_text, db_status = _database_status(config.session.db_path)
+    colour = {"ok": "green", "warn": "yellow", "error": "red"}[db_status]
+    table.add_row("database", f"[{colour}]{escape(db_text)}[/]")
+    if db_status == "error":
+        problems += 1
+
+    counter = build_counter(chosen.tokenizer)
+    tokenizer = (
+        chosen.tokenizer
+        if counter.name == chosen.tokenizer
+        else f"{chosen.tokenizer} → {counter.name}"
+    )
+    table.add_row("tokenizer", f"[green]{escape(tokenizer)}[/]")
+    table.add_row("preset", escape(config.agent.preset))
+    plugin_dirs = ", ".join(str(path) for path in config.plugins.dirs) or "(none)"
     table.add_row(
-        "ripgrep",
-        "found" if shutil.which("rg") else "missing (winget install BurntSushi.ripgrep.MSVC)",
+        "plugins",
+        f"allow {len(config.plugins.allow)} · dirs: {escape(plugin_dirs)}",
     )
 
     sandbox = RootedPathPolicy(project_root(cwd))
@@ -419,7 +597,69 @@ def _doctor(config_path: Path | None, profile_name: str | None, cwd: Path) -> in
     table.add_row("platform", f"{platform.system()} {platform.release()}")
 
     console.print(table)
-    return 0 if problems == 0 else 1
+    return EXIT_OK if problems == 0 else EXIT_FAILURE
+
+
+LONG_PATHS_KEY = r"SYSTEM\CurrentControlSet\Control\FileSystem"
+
+
+def _shell_path(config: Config) -> Path | None:
+    """Resolve `tools.shell` the same way the terminal backend will, so doctor cannot lie."""
+    choice = config.tools.shell
+    name = ("powershell" if os.name == "nt" else "bash") if choice == "auto" else choice
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def _console_code_page() -> int | None:
+    if os.name != "nt":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    try:
+        return int(windll.kernel32.GetConsoleOutputCP())
+    except (AttributeError, OSError):
+        return None
+
+
+def _long_paths_enabled() -> bool | None:
+    if os.name != "nt":
+        return None
+    import winreg  # local: the module only exists on Windows
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, LONG_PATHS_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
+    except OSError:
+        return None
+    return bool(value)
+
+
+def _binary_version(binary: Path) -> str | None:
+    try:
+        completed = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            timeout=10.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    first = completed.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    return first[0] if first else None
+
+
+def _database_status(db_path: Path) -> tuple[str, str]:
+    """`(text, status)` where status is `ok`, `warn`, or `error`; never creates the file."""
+    target = db_path.expanduser()
+    parent = target.parent
+    if not parent.exists():
+        return (f"will be created at {target} on first run", "warn")
+    if not os.access(parent, os.W_OK):
+        return (f"{parent} is not writable · fix: choose session.db_path", "error")
+    return (f"writable: {target}", "ok")
 
 
 @main.command()
@@ -441,6 +681,84 @@ def init(target: Path, force: bool) -> None:
     target.write_text(DEFAULT_CONFIG_YAML, encoding="utf-8")
     console.print(f"[green]wrote {target}[/]")
     console.print(f"[dim]default config path when none is found: {DEFAULT_CONFIG_PATH}[/]")
+
+
+@main.command()
+@click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
+@click.option("--schema", "schema_for", default=None, help="Print one tool's JSON Schema and exit.")
+@click.option("--json", "output_json", is_flag=True, help="Emit the catalogue as JSON.")
+@click.option("--no-plugins", is_flag=True, help="Ignore plugins.allow for this run.")
+def tools(
+    config_path: Path | None, schema_for: str | None, output_json: bool, no_plugins: bool
+) -> None:
+    """List the tools the model can see, with approval kind and availability."""
+    raise SystemExit(_tools(config_path, schema_for, output_json, no_plugins))
+
+
+def _tools(
+    config_path: Path | None, schema_for: str | None, output_json: bool, no_plugins: bool
+) -> int:
+    console = Console()
+    config_result = load_config(config_path)
+    if isinstance(config_result, Err):
+        console.print(f"[red]{escape(config_result.error.render())}[/]")
+        return EXIT_FAILURE
+
+    catalog_result = discover_catalog(config_result.value, no_plugins=no_plugins)
+    if isinstance(catalog_result, Err):
+        console.print(f"[red]{escape(catalog_result.error.render())}[/]")
+        return EXIT_FAILURE
+    catalog = catalog_result.value
+
+    if schema_for is not None:
+        if catalog.get(schema_for) is None:
+            console.print(
+                f"[red]unknown tool: {escape(schema_for)}[/] "
+                f"· known: {escape(', '.join(sorted(catalog.names())))}"
+            )
+            return EXIT_FAILURE
+        schemas = catalog.specs([schema_for], detail="full")
+        console.print_json(json.dumps(schemas[0].to_dict(), ensure_ascii=False))
+        return EXIT_OK
+
+    entries = catalog.available()
+    if output_json:
+        payload = [
+            {
+                "name": entry.spec.name,
+                "approval": entry.spec.approval.value,
+                "available": entry.availability.ok,
+                "reason": entry.availability.reason,
+                "tags": sorted(entry.spec.tags),
+                "spec_version": entry.spec.spec_version,
+                "summary": entry.spec.summary,
+            }
+            for entry in entries
+        ]
+        console.print_json(json.dumps(payload, ensure_ascii=False))
+        return EXIT_OK
+
+    table = Table(title="hermes tools", show_header=True, header_style="bold")
+    table.add_column("tool")
+    table.add_column("approval")
+    table.add_column("tags")
+    table.add_column("summary")
+    for entry in entries:
+        table.add_row(
+            escape(entry.spec.name),
+            escape(entry.spec.approval.value),
+            escape(", ".join(sorted(entry.spec.tags))),
+            escape(entry.spec.summary),
+        )
+    console.print(table)
+
+    for name in sorted(catalog.names()):
+        unavailable_entry = catalog.get(name)
+        if unavailable_entry is None or unavailable_entry.availability.ok:
+            continue
+        reason = unavailable_entry.availability.reason or "unavailable"
+        console.print(f"[yellow]{escape(name)}: {escape(reason)}[/]")
+    return EXIT_OK
 
 
 if __name__ == "__main__":

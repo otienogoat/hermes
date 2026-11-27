@@ -1,0 +1,33 @@
+{
+  "function": {
+    "description": "Reads a UTF-8 text file from inside the project root and returns it with 1-based line numbers, so later edits can cite exact lines. Use start_line/end_line for large files.",
+    "name": "read_file",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "end_line": {
+          "default": null,
+          "description": "Last line to return (inclusive).",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Path to the file, relative to the project root.",
+          "type": "string"
+        },
+        "start_line": {
+          "default": null,
+          "description": "First line to return (1-based).",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

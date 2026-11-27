@@ -122,10 +122,12 @@ class CliSurface(Surface):
         *,
         show_reasoning: bool = False,
         interactive: bool = True,
+        output_json: bool = False,
     ) -> None:
         self._console = console or Console()
         self._show_reasoning = show_reasoning
         self._interactive = interactive
+        self._output_json = output_json
         self._mid_line = False
 
     @property
@@ -137,6 +139,13 @@ class CliSurface(Surface):
         return self._interactive
 
     def render(self, event: AgentEvent) -> None:
+        if self._output_json:
+            # One event per line and nothing else: `--json` is a machine surface, so it bypasses
+            # rich's markup and soft wrapping entirely (PLAN.md §9.4).
+            stream = self._console.file
+            stream.write(event.to_json() + "\n")
+            stream.flush()
+            return
         line = event_line(event, show_reasoning=self._show_reasoning)
         if line is None:
             return
