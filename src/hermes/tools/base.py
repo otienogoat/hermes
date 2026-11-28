@@ -26,7 +26,9 @@ from hermes.tools.sandbox import Mode, PathPolicy
 from hermes.tools.spec import Availability, ToolFailure, ToolOutput, ToolSpec
 
 if TYPE_CHECKING:
+    from hermes.core.recall import SessionRecall
     from hermes.core.receipts import ReceiptStore
+    from hermes.memory.store import MemoryStore
     from hermes.tools.catalog import PrerequisiteProbe
 
 ClarifyFn = Callable[[str, tuple[str, ...]], Awaitable[str | None]]
@@ -47,6 +49,9 @@ class ToolContext:
     clarify: ClarifyFn | None = None
     progress: ProgressFn | None = None
     receipts: ReceiptStore | None = None
+    memory: MemoryStore | None = None
+    memory_dir: Path | None = None
+    recall: SessionRecall | None = None
 
     def resolve_path(self, raw: str, *, mode: Mode = "read") -> Result[Path, ToolFailure]:
         """The only sanctioned way for a tool to turn a string into a path."""

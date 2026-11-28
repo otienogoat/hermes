@@ -43,7 +43,11 @@ assert add(2, 3) == 5
 
 
 def run_command() -> str:
-    return f"& '{sys.executable}' test_calc.py"
+    # `-B` keeps the test deterministic: the patch below replaces `a - b` with `a + b`, which is the
+    # same byte length, and CPython validates a `.pyc` by (mtime in whole seconds, size). Without
+    # `-B` a second run inside the same second reuses the first run's bytecode and the file under
+    # test is silently the old one. This is a platform hazard, not a property of the tool.
+    return f"& '{sys.executable}' -B test_calc.py"
 
 
 async def test_agent_patches_a_failing_file_and_runs_the_test_green(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ releases it, both idempotent (AGENTS.md Rule 9).
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timedelta
@@ -21,14 +22,22 @@ from typing import Self, TypeVar
 from hermes.core.clock import Clock
 from hermes.core.events import AgentEvent
 from hermes.core.messages import Message
+from hermes.core.recall import RecallHit, RecallKind, indexable_event_text
 from hermes.core.receipts import ProcessReceipt
 from hermes.core.result import Err
-from hermes.session.store import SessionMeta
+from hermes.session.store import SessionMeta, SessionSummary
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+SEARCH_SCHEMA_PATH = Path(__file__).with_name("search.sql")
 RECEIPT_MAX_ROWS = 64
 RECEIPT_MAX_AGE_DAYS = 7
 RECEIPT_MAX_BYTES = 200_000
+SEARCH_MAX_BODY_CHARS = 32_000
+SEARCH_MAX_TERMS = 8
+SEARCH_SNIPPET_TOKENS = 12
+SEARCH_BODY_COLUMN = 5
+
+TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
 T = TypeVar("T")
 
@@ -43,6 +52,7 @@ class SqliteSessionStore:
         self._clock = clock
         self._connection: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
+        self._fts = False
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -103,10 +113,25 @@ class SqliteSessionStore:
         return await self.get(session_id) is not None
 
     async def append_message(self, session_id: str, message: Message) -> None:
-        await self._write(
-            "INSERT INTO messages (session_id, message_json, created_at) VALUES (?, ?, ?)",
-            (session_id, _message_json(message), self._clock.now().isoformat()),
-        )
+        body = _clip(message.text())
+
+        def insert(connection: sqlite3.Connection) -> None:
+            cursor = connection.execute(
+                "INSERT INTO messages (session_id, message_json, created_at) VALUES (?, ?, ?)",
+                (session_id, _message_json(message), self._clock.now().isoformat()),
+            )
+            if body:
+                self._index(
+                    connection,
+                    session_id=session_id,
+                    position=int(cursor.lastrowid or 0),
+                    kind=RecallKind.MESSAGE,
+                    label=message.role.value,
+                    body=body,
+                )
+            connection.commit()
+
+        await self._call(insert)
 
     async def messages(self, session_id: str) -> tuple[Message, ...]:
         rows = await self._all(
@@ -114,6 +139,33 @@ class SqliteSessionStore:
             (session_id,),
         )
         return tuple(_message_from_json(str(row["message_json"])) for row in rows)
+
+    async def list_sessions(self, *, limit: int = 20) -> tuple[SessionSummary, ...]:
+        rows = await self._all(
+            "SELECT s.session_id, s.model, s.cwd, s.created_at, s.parent_session_id, "
+            "(SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count, "
+            "(SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count "
+            "FROM sessions s ORDER BY s.created_at DESC, s.session_id DESC LIMIT ?",
+            (max(1, limit),),
+        )
+        return tuple(
+            SessionSummary(
+                meta=SessionMeta(
+                    session_id=str(row["session_id"]),
+                    model=str(row["model"]),
+                    cwd=str(row["cwd"]),
+                    created_at=datetime.fromisoformat(str(row["created_at"])),
+                    parent_session_id=(
+                        str(row["parent_session_id"])
+                        if row["parent_session_id"] is not None
+                        else None
+                    ),
+                ),
+                message_count=int(row["message_count"]),
+                event_count=int(row["event_count"]),
+            )
+            for row in rows
+        )
 
     # ------------------------------------------------------------------ EventLog
 
@@ -148,6 +200,17 @@ class SqliteSessionStore:
                     event.to_json(),
                 ),
             )
+            body = indexable_event_text(event)
+            if body:
+                self._index(
+                    connection,
+                    session_id=event.session_id,
+                    position=event.seq,
+                    kind=RecallKind.EVENT,
+                    label=event.type.value,
+                    body=_clip(body),
+                    ts=event.ts,
+                )
             connection.commit()
 
         await self._call(insert)
@@ -171,6 +234,77 @@ class SqliteSessionStore:
                     f"corrupt event row for {session_id}: {decoded.error.code}"
                 )
             yield decoded.value
+
+    # ------------------------------------------------------------------ SessionRecall
+
+    async def search(self, query: str, *, limit: int = 10) -> tuple[RecallHit, ...]:
+        """Full-text search over messages and events, newest-first only in the fallback backend.
+
+        FTS5 ranks by bm25 (`ORDER BY rank`); the `LIKE` fallback cannot rank, so it orders by time.
+        Both return the same shape, so `session_search` never learns which backend answered.
+        """
+        terms = _search_terms(query)
+        if not terms:
+            return ()
+        rows = await self._call(
+            lambda connection: self._search_rows(connection, terms, max(1, limit))
+        )
+        return tuple(
+            RecallHit(
+                session_id=session_id,
+                position=position,
+                kind=RecallKind(kind),
+                label=label,
+                ts=datetime.fromisoformat(ts),
+                snippet=snippet,
+            )
+            for session_id, position, kind, label, ts, snippet in rows
+        )
+
+    def _search_rows(
+        self,
+        connection: sqlite3.Connection,
+        terms: tuple[str, ...],
+        limit: int,
+    ) -> list[tuple[str, int, str, str, str, str]]:
+        if self._fts:
+            expression = " AND ".join(f'"{term}"*' for term in terms)
+            rows = connection.execute(
+                "SELECT session_id, position, kind, label, ts, "
+                f"snippet(search_index, {SEARCH_BODY_COLUMN}, '[', ']', '...', "
+                f"{SEARCH_SNIPPET_TOKENS}) AS snippet "
+                "FROM search_index WHERE search_index MATCH ? ORDER BY rank LIMIT ?",
+                (expression, limit),
+            ).fetchall()
+            return [
+                (
+                    str(row["session_id"]),
+                    int(row["position"]),
+                    str(row["kind"]),
+                    str(row["label"]),
+                    str(row["ts"]),
+                    str(row["snippet"]),
+                )
+                for row in rows
+            ]
+
+        clauses = " AND ".join("body LIKE ?" for _ in terms)
+        rows = connection.execute(
+            "SELECT session_id, position, kind, label, ts, body FROM search_fallback "
+            f"WHERE {clauses} ORDER BY ts DESC, position DESC LIMIT ?",
+            (*[f"%{term}%" for term in terms], limit),
+        ).fetchall()
+        return [
+            (
+                str(row["session_id"]),
+                int(row["position"]),
+                str(row["kind"]),
+                str(row["label"]),
+                str(row["ts"]),
+                _excerpt(str(row["body"]), terms),
+            )
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------ ReceiptStore
 
@@ -268,8 +402,78 @@ class SqliteSessionStore:
         if str(self._path) != ":memory:":
             connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        # Commit the base schema before attempting FTS5: on 3.12+ `executescript` no longer
+        # commits implicitly, and a failed CREATE VIRTUAL TABLE must not take `search_fallback`
+        # down with it.
+        connection.commit()
+        self._fts = _enable_fts(connection)
+        self._backfill_search(connection)
         connection.commit()
         return connection
+
+    def _backfill_search(self, connection: sqlite3.Connection) -> None:
+        """Index rows that predate the index: an M2 database opened by M3.
+
+        Runs at most once per database — any indexed row means the index is live, because `_index`
+        writes in the same transaction as the message or event. The whole pass commits at the end,
+        so an interrupted backfill rolls back and is retried on the next open rather than leaving a
+        half-indexed history.
+        """
+        table = "search_index" if self._fts else "search_fallback"
+        if connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]:
+            return
+        for row in connection.execute(
+            "SELECT id, session_id, message_json, created_at FROM messages ORDER BY id"
+        ).fetchall():
+            message = _message_from_json(str(row["message_json"]))
+            body = _clip(message.text())
+            if body:
+                self._index(
+                    connection,
+                    session_id=str(row["session_id"]),
+                    position=int(row["id"]),
+                    kind=RecallKind.MESSAGE,
+                    label=message.role.value,
+                    body=body,
+                    ts=datetime.fromisoformat(str(row["created_at"])),
+                )
+        for row in connection.execute(
+            "SELECT session_id, seq, ts, event_json FROM events ORDER BY session_id, seq"
+        ).fetchall():
+            decoded = AgentEvent.from_json(str(row["event_json"]))
+            if isinstance(decoded, Err):
+                continue
+            event = decoded.value
+            event_body = indexable_event_text(event)
+            if event_body:
+                self._index(
+                    connection,
+                    session_id=event.session_id,
+                    position=event.seq,
+                    kind=RecallKind.EVENT,
+                    label=event.type.value,
+                    body=_clip(event_body),
+                    ts=event.ts,
+                )
+
+    def _index(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+        position: int,
+        kind: RecallKind,
+        label: str,
+        body: str,
+        ts: datetime | None = None,
+    ) -> None:
+        table = "search_index" if self._fts else "search_fallback"
+        stamp = (ts or self._clock.now()).isoformat()
+        connection.execute(
+            f"INSERT INTO {table} (session_id, position, kind, label, ts, body) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, position, kind.value, label, stamp, body),
+        )
 
     def _require(self) -> sqlite3.Connection:
         if self._connection is None:
@@ -327,3 +531,45 @@ def _receipt_from_row(row: sqlite3.Row) -> ProcessReceipt:
         exit_code=int(exit_code) if exit_code is not None else None,
         output_bytes=int(row["output_bytes"]),
     )
+
+
+def _enable_fts(connection: sqlite3.Connection) -> bool:
+    """Create the FTS5 index, or report that this interpreter lacks it.
+
+    A Python build without FTS5 is a supported configuration, not a crash: `session_search` falls
+    back to `search_fallback`, which is created by the base schema and already committed here.
+    """
+    try:
+        connection.executescript(SEARCH_SCHEMA_PATH.read_text(encoding="utf-8"))
+    except sqlite3.OperationalError:
+        return False
+    return True
+
+
+def _search_terms(query: str) -> tuple[str, ...]:
+    """Deduplicated word terms, capped, lowercased. Punctuation never reaches the MATCH parser."""
+    unique: list[str] = []
+    for term in TOKEN_RE.findall(query):
+        lowered = term.lower()
+        if lowered not in unique:
+            unique.append(lowered)
+    return tuple(unique[:SEARCH_MAX_TERMS])
+
+
+def _clip(text: str) -> str:
+    """Bound the indexed body: a 4 MiB tool result must not become a 4 MiB index row."""
+    trimmed = text.strip()
+    return trimmed[:SEARCH_MAX_BODY_CHARS]
+
+
+def _excerpt(body: str, terms: tuple[str, ...]) -> str:
+    """Fallback snippet: a window around the first match, since `LIKE` cannot produce one."""
+    lowered = body.lower()
+    found = [index for term in terms if (index := lowered.find(term)) >= 0]
+    if not found:
+        return body[:240].replace("\n", " ")
+    start = max(0, min(found) - 80)
+    end = min(len(body), start + 240)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(body) else ""
+    return prefix + body[start:end].replace("\n", " ") + suffix

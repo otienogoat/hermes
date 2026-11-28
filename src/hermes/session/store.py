@@ -3,6 +3,10 @@
 M1 ships the in-memory version so the loop is testable without SQLite; `session/sqlite.py` (M2)
 implements the same protocols. Message history is a list of `Message`, never a pair of nullable
 fields — that is what makes tool-call pairing checkable.
+
+M3 adds two read-side protocols: `SessionIndex` for `hermes sessions list` and `SessionRecall` for
+the `session_search` tool. `SessionRecall` itself is declared in `core/recall.py` because `tools/`
+may not import this layer.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from typing import Protocol
 from hermes.core.clock import Clock, SystemClock
 from hermes.core.events import AgentEvent
 from hermes.core.messages import Message
+from hermes.core.recall import SessionRecall
 from hermes.core.receipts import ProcessReceipt, ReceiptStore
 
 __all__ = [
@@ -23,8 +28,11 @@ __all__ = [
     "InMemorySessionStore",
     "ProcessReceipt",
     "ReceiptStore",
+    "SessionIndex",
     "SessionMeta",
+    "SessionRecall",
     "SessionStore",
+    "SessionSummary",
 ]
 
 
@@ -37,12 +45,25 @@ class SessionMeta:
     parent_session_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SessionSummary:
+    """One row for `hermes sessions list`: metadata plus the two counts a reader asks for."""
+
+    meta: SessionMeta
+    message_count: int
+    event_count: int
+
+
 class SessionStore(Protocol):
     async def create(self, meta: SessionMeta) -> None: ...
     async def get(self, session_id: str) -> SessionMeta | None: ...
     async def exists(self, session_id: str) -> bool: ...
     async def append_message(self, session_id: str, message: Message) -> None: ...
     async def messages(self, session_id: str) -> tuple[Message, ...]: ...
+
+
+class SessionIndex(Protocol):
+    async def list_sessions(self, *, limit: int = 20) -> tuple[SessionSummary, ...]: ...
 
 
 class EventLog(Protocol):
@@ -72,6 +93,22 @@ class InMemorySessionStore:
 
     async def messages(self, session_id: str) -> tuple[Message, ...]:
         return tuple(self._messages.get(session_id, ()))
+
+    async def list_sessions(self, *, limit: int = 20) -> tuple[SessionSummary, ...]:
+        """Newest first. `event_count` is always 0: events live in a separate `EventLog` here."""
+        ordered = sorted(
+            self._meta.values(),
+            key=lambda meta: (meta.created_at, meta.session_id),
+            reverse=True,
+        )
+        return tuple(
+            SessionSummary(
+                meta=meta,
+                message_count=len(self._messages.get(meta.session_id, ())),
+                event_count=0,
+            )
+            for meta in ordered[:limit]
+        )
 
     def all(self) -> dict[str, tuple[Message, ...]]:
         return {key: tuple(value) for key, value in self._messages.items()}

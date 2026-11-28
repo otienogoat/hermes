@@ -139,9 +139,9 @@ L0  core/ ............................ events, results, errors, clock, ids, logg
 | L0 | `core/` | stdlib, `pydantic` | anything in `hermes.*` except `core.*` |
 | L1 | `config/` | `core`, `pydantic`, `dotenv` | `llm`, `tools`, `agent`, `surfaces` |
 | L2 | `llm/` | `core`, `config`, `openai` (in transports only) | `agent`, `tools`, `context`, `session`, `memory`, `surfaces` |
-| L2 | `tools/` | `core`, `config` | `agent`, `llm` (specs are plain data), `surfaces` |
+| L2 | `tools/` | `core`, `config`, `memory` | `agent`, `llm` (specs are plain data), `session`, `surfaces` |
 | L2 | `context/` | `core`, `config` | `agent`, `llm`, `tools`, `session`, `memory`, `surfaces` |
-| L2 | `memory/` | `core`, `config` | `agent`, `llm`, `surfaces` |
+| L2 | `memory/` | `core`, `config` | `agent`, `llm`, `session`, `tools`, `surfaces` |
 | L2 | `session/` | `core`, `config` | `agent`, `llm`, `tools`, `surfaces` |
 | L3 | `agent/` | L0–L2 | `surfaces` |
 | L4 | `surfaces/` | `agent`, `core`, `config` | `tools.builtin` (no direct tool imports) |
@@ -156,6 +156,10 @@ Three deliberate choices:
 - **`context/` does not import `tools/`.** Tool selection is orchestration, so `AgentLoop` calls
   `ToolsetResolver` and passes the resulting `Sequence[ToolSchema]` into `ContextManager.build()`.
   The manager assembles a prompt from what it is given and never reads the catalog (§5.4).
+- **`tools/` imports `memory/` but not `session/`.** The `memory` tool needs the `MemoryStore`
+  protocol, which is a data-layer contract; `session_search` needs the session database, so its
+  protocol lives in `core/recall.py` — the same trade `core/receipts.py` makes for `process_manage`
+  (§8.2).
 
 The shared vocabulary is `core/messages.py`, not `llm/types.py`. `Message`, `ContentBlock` and
 `ToolSchema` are what `context/` assembles and what `session/` persists, so putting them in `llm/`
@@ -235,6 +239,8 @@ hermes/
 │   │   ├── errors.py              # exception taxonomy (programmer error only)
 │   │   ├── ids.py                 # new_session_id(), new_event_id(), new_call_id()
 │   │   ├── clock.py               # Clock protocol + SystemClock + FakeClock
+│   │   ├── receipts.py            # ProcessReceipt + ReceiptStore (so tools/ need not see session/)
+│   │   ├── recall.py              # M3: RecallHit + SessionRecall (same reason as receipts.py)
 │   │   └── logging.py             # configure_logging(), get_logger()
 │   │
 │   ├── config/
@@ -273,7 +279,9 @@ hermes/
 │   │   │   ├── todo_list.py
 │   │   │   ├── clarify.py
 │   │   │   ├── terminal.py        # M2 wrapper over terminal backends
-│   │   │   └── process_manage.py  # M2
+│   │   │   ├── process_manage.py  # M2
+│   │   │   ├── memory.py          # M3 (read/write/list; write is approval-gated)
+│   │   │   └── session_search.py  # M3 (FTS5 over messages and events)
 │   │   └── terminal/
 │   │       ├── base.py            # TerminalBackend ABC + TerminalResult
 │   │       ├── local.py           # LocalTerminalBackend (PowerShell 5.1 baseline)
@@ -291,9 +299,10 @@ hermes/
 │   │
 │   ├── session/
 │   │   ├── state.py               # SessionState (dataclass with real fields)
-│   │   ├── store.py               # SessionStore protocol
+│   │   ├── store.py               # SessionStore + SessionIndex protocols, SessionSummary
 │   │   ├── sqlite.py              # SqliteSessionStore (messages, events, FTS)
-│   │   └── schema.sql             # DDL (§3.6)
+│   │   ├── schema.sql             # DDL (§3.6) + the `LIKE` fallback table
+│   │   └── search.sql             # M3: FTS5 virtual table, executed separately
 │   │
 │   ├── agent/
 │   │   ├── loop.py                # AgentLoop.run() -> AsyncIterator[AgentEvent]
@@ -997,6 +1006,18 @@ llm:
       tokenizer: cohere
       tier: hosted
   retry: { max_attempts: 4, base_delay_s: 1.0, max_delay_s: 20.0, jitter: 0.2 }
+
+# Durable state. `session.db_path` is both the session database and the memory database: one file,
+# two connections in WAL mode, because `memory/` may not import `session/` (§1.1).
+session:
+  db_path: "~/.hermes/hermes.db"
+  cwd: "."
+
+# The markdown projections of `memory/`. `project: false` keeps memory in the database only, so a
+# watched project directory never gains a MEMORY.md.
+memory:
+  dir: "~/.hermes/memory"
+  project: true
 ```
 
 ```python
@@ -1023,6 +1044,16 @@ class LLMProfile(BaseModel):
 class Pricing(BaseModel):
     input_per_m: float = 0.0
     output_per_m: float = 0.0
+
+class SessionConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    db_path: Path = Path("~/.hermes/hermes.db")
+    cwd: Path = Path(".")
+
+class MemoryConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    dir: Path = Path("~/.hermes/memory")
+    project: bool = True
 ```
 
 `extra="forbid"` on every config model: a typo in `config.yaml` must fail at load with the field
@@ -2401,9 +2432,38 @@ none thereafter in the session.
 
 **Build:** `session/sqlite.py` (FTS5 indexes over the M2 events and messages), `memory/{store,sqlite,render}.py`, `memory` (read/write/list), `session_search`, `hermes sessions list|show|replay`.
 
+**Ships:** two tools (`memory`, `session_search`), one projection writer (`memory/render.py`), one
+read-side CLI group, and `core/recall.py` — the protocol that lets `tools/` query sessions without
+importing `session/`.
+
+**Decisions made while building it:**
+
+1. **The database is the only store.** `MEMORY.md` / `USER.md` / `SOUL.md` are rendered from
+   `memory_entries` after every successful write and carry a generated-file header. Nothing reads
+   them back, so an edit to the markdown is overwritten by the next write rather than silently
+   diverging (§0.5).
+2. **`memory` is one tool with `action: read | write | list`.** A read-only profile is an approval
+   policy (`ApprovalKind.DESTRUCTIVE` on the tool), not a second tool (§6.1 row 10).
+3. **`session_search` indexes a projection, not the event JSON.** `core/recall.py` decides which
+   payloads carry a durable fact (`TEXT_COMPLETED`, `TOOL_RESULT`, `TOOL_FAILED`, `ERROR`) and
+   extracts the text; deltas are skipped because `TEXT_COMPLETED` already holds the whole message.
+4. **FTS5 is optional at runtime.** `session/search.sql` is executed separately from `schema.sql`;
+   a Python build without FTS5 sets `_fts = False` and `search()` falls back to a `LIKE` query over
+   `search_fallback`, which the base schema always creates. The tool never learns which answered.
+5. **A miss is a success.** `session_search` returns `0 match(es)` with zero hits; `not_found` would
+   invite the model to retry the same query.
+6. **`memory/` opens its own connection** to `session.db_path` (WAL) instead of borrowing the session
+   store's, because the layer table forbids `memory/ → session/`.
+7. **`hermes sessions replay` defaults to `--format json`**, one `event.to_json()` per line, so its
+   output is byte-comparable with an event snapshot; `--format text` goes through `CliSurface`'s
+   renderer instead.
+
 **Done when:** restart preserves a session; `MEMORY.md` regenerates byte-identically from the DB;
 `session_search` finds a fact stated five sessions ago; replay of a recorded session matches its
 event snapshot.
+
+**Acceptance:** `tests/integration/test_m3_acceptance.py` states all four claims against the real
+composition root and the real SQLite store; only the model is scripted.
 
 ### M4 — Context, compaction, web
 

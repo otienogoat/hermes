@@ -47,3 +47,19 @@ CREATE TABLE IF NOT EXISTS process_receipts (
 );
 
 CREATE INDEX IF NOT EXISTS receipts_by_started_at ON process_receipts(started_at);
+
+-- Used only when the interpreter's SQLite has no FTS5 (see `search.sql`). Keeping it in the base
+-- schema means `session_search` has one storage contract with two backends, and `_open()` never has
+-- to decide whether the table exists.
+CREATE TABLE IF NOT EXISTS search_fallback (
+    session_id TEXT NOT NULL,
+    position   INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    ts         TEXT NOT NULL,
+    body       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS search_fallback_by_session
+    ON search_fallback(session_id, position);
+

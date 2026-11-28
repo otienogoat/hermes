@@ -19,6 +19,7 @@ RANK = {
     "core": 0,
     "config": 1,
     "llm": 2,
+    "memory": 2,  # protocol + projections; `tools/` may consume it, it may not see `session/`
     "tools": 3,
     "context": 4,
     "session": 4,

@@ -79,6 +79,10 @@ surface:
 session:
   db_path: "~/.hermes/hermes.db"
   cwd: "."
+
+memory:
+  dir: "~/.hermes/memory"          # MEMORY.md / USER.md / SOUL.md are rendered here
+  project: true
 """
 
 

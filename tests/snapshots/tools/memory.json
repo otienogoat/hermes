@@ -1,0 +1,46 @@
+{
+  "function": {
+    "description": "Long-term memory. Use it for facts worth keeping after this session ends: how to build the project, a decision and its reason, a user preference. Read before assuming; write a short value under a stable key so a later session can find it.",
+    "name": "memory",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "'read' one key, 'write' one key, or 'list' the document's keys.",
+          "enum": [
+            "read",
+            "write",
+            "list"
+          ],
+          "type": "string"
+        },
+        "doc": {
+          "default": "memory",
+          "description": "Which document: 'memory' for facts, 'user' for preferences, 'soul' for style.",
+          "enum": [
+            "memory",
+            "user",
+            "soul"
+          ],
+          "type": "string"
+        },
+        "key": {
+          "default": null,
+          "description": "Stable slug such as 'build-command'. Required for 'read' and 'write'.",
+          "type": "string"
+        },
+        "value": {
+          "default": null,
+          "description": "Text to store, replacing any previous value. Required for 'write'.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

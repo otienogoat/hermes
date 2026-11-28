@@ -15,10 +15,12 @@ import platform
 import shutil
 import subprocess
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import click
+from rich import box
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
@@ -36,6 +38,7 @@ from hermes.core.clock import Clock, SystemClock
 from hermes.core.errors import BuildProblem
 from hermes.core.events import ApprovalRequested
 from hermes.core.logging import Logger, configure_logging, get_logger
+from hermes.core.messages import Message
 from hermes.core.result import Err, Ok, Result
 from hermes.llm.fake import FakeTransport
 from hermes.llm.limits import effective_context, effective_max_output, validate_profile
@@ -44,8 +47,9 @@ from hermes.llm.openrouter import OpenRouterTransport
 from hermes.llm.retry import RetryPolicy
 from hermes.llm.tokens import build_counter
 from hermes.llm.transport import Transport
+from hermes.memory.sqlite import MemoryStoreError, SqliteMemoryStore
 from hermes.session.sqlite import SessionStoreError, SqliteSessionStore
-from hermes.surfaces.cli.surface import CliSurface
+from hermes.surfaces.cli.surface import CliSurface, event_line
 from hermes.tools.catalog import SystemProbe, ToolCatalog
 from hermes.tools.resolver import ToolsetResolver
 from hermes.tools.sandbox import RootedPathPolicy, policy_problems
@@ -76,13 +80,17 @@ class Runtime:
     context_window: int
     session_id: str
     store: SqliteSessionStore
+    memory: SqliteMemoryStore
 
     async def close(self) -> None:
-        """Release the loop's process trees, then the database connection (Rule 9)."""
+        """Release the loop's process trees, then both database connections (Rule 9)."""
         try:
             await self.loop.close()
         finally:
-            await self.store.close()
+            try:
+                await self.store.close()
+            finally:
+                await self.memory.close()
 
 
 def make_transport(
@@ -229,6 +237,19 @@ async def build(
                 hint="check session.db_path in config.yaml and that the directory is writable",
             )
         )
+    memory = SqliteMemoryStore(config.session.db_path.expanduser(), clock=clock)
+    try:
+        await memory.start()
+    except MemoryStoreError as exc:
+        await store.close()
+        return Err(
+            BuildProblem(
+                code="memory_store_unavailable",
+                message=f"cannot open the memory database {config.session.db_path}: {exc}",
+                hint="check session.db_path in config.yaml and that the directory is writable",
+            )
+        )
+    memory_dir = config.memory.dir.expanduser() if config.memory.project else None
     counter = build_counter(chosen.tokenizer)
     window = effective_context(chosen, transport.capabilities)
     detail: SchemaDetail = "full" if window >= 16_000 else "summary"
@@ -275,6 +296,9 @@ async def build(
         approval_handler=approval_handler_for(surface),
         clarify_handler=clarify_handler_for(surface),
         receipts=store,
+        memory=memory,
+        memory_dir=memory_dir,
+        recall=store,
     )
 
     return Ok(
@@ -286,6 +310,7 @@ async def build(
             context_window=window,
             session_id=session_id or ids.new_session_id(),
             store=store,
+            memory=memory,
         )
     )
 
@@ -759,6 +784,151 @@ def _tools(
         reason = unavailable_entry.availability.reason or "unavailable"
         console.print(f"[yellow]{escape(name)}: {escape(reason)}[/]")
     return EXIT_OK
+
+
+@main.group()
+def sessions() -> None:
+    """Inspect, show, and replay recorded sessions."""
+
+
+@sessions.command("list")
+@click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
+@click.option("--limit", type=int, default=20, show_default=True, help="Rows to show.")
+def sessions_list(config_path: Path | None, limit: int) -> None:
+    """Newest sessions first, with message and event counts."""
+    raise SystemExit(
+        _with_store(config_path, lambda store, console: _list_sessions(store, console, limit))
+    )
+
+
+@sessions.command("show")
+@click.argument("session_id")
+@click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
+def sessions_show(config_path: Path | None, session_id: str) -> None:
+    """Print one session's metadata and message transcript."""
+    raise SystemExit(
+        _with_store(config_path, lambda store, console: _show_session(store, console, session_id))
+    )
+
+
+@sessions.command("replay")
+@click.argument("session_id")
+@click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["json", "text"]),
+    default="json",
+    show_default=True,
+    help="json emits one event per line, byte-comparable with an event snapshot.",
+)
+def sessions_replay(config_path: Path | None, session_id: str, fmt: str) -> None:
+    """Re-emit a recorded session's events, without calling a model."""
+    raise SystemExit(
+        _with_store(
+            config_path, lambda store, console: _replay_session(store, console, session_id, fmt)
+        )
+    )
+
+
+def _with_store(
+    config_path: Path | None,
+    work: Callable[[SqliteSessionStore, Console], Awaitable[int]],
+) -> int:
+    """Open the session database for a read-only command and always close it (Rule 9)."""
+    console = Console()
+    config_result = load_config(config_path)
+    if isinstance(config_result, Err):
+        console.print(f"[red]{escape(config_result.error.render())}[/]")
+        return EXIT_FAILURE
+    db_path = config_result.value.session.db_path.expanduser()
+
+    async def run() -> int:
+        store = SqliteSessionStore(db_path, clock=SystemClock())
+        try:
+            await store.start()
+        except SessionStoreError as exc:
+            console.print(f"[red]cannot open {escape(str(db_path))}: {escape(str(exc))}[/]")
+            return EXIT_FAILURE
+        try:
+            return await work(store, console)
+        finally:
+            await store.close()
+
+    return asyncio.run(run())
+
+
+async def _list_sessions(store: SqliteSessionStore, console: Console, limit: int) -> int:
+    summaries = await store.list_sessions(limit=limit)
+    if not summaries:
+        console.print("[dim]no sessions recorded yet[/]")
+        return EXIT_OK
+    # Five columns, no cwd: an 80-column console must still show a full session id, and `show`
+    # prints the working directory for the session you picked. Short headers keep it inside 80.
+    table = Table(title="hermes sessions", show_header=True, header_style="bold",
+                  box=box.SIMPLE_HEAD)
+    table.add_column("session", no_wrap=True)
+    table.add_column("created", no_wrap=True)
+    table.add_column("model", no_wrap=True)
+    table.add_column("msgs", justify="right")
+    table.add_column("events", justify="right")
+    for summary in summaries:
+        meta = summary.meta
+        table.add_row(
+            escape(meta.session_id),
+            meta.created_at.strftime("%Y-%m-%d %H:%M"),
+            escape(meta.model),
+            str(summary.message_count),
+            str(summary.event_count),
+        )
+    console.print(table)
+    return EXIT_OK
+
+
+async def _show_session(store: SqliteSessionStore, console: Console, session_id: str) -> int:
+    meta = await store.get(session_id)
+    if meta is None:
+        console.print(f"[red]unknown session: {escape(session_id)}[/]")
+        return EXIT_FAILURE
+    console.print(
+        f"[bold]{escape(meta.session_id)}[/] "
+        f"[dim]{escape(meta.model)} | {meta.created_at.isoformat()} | {escape(meta.cwd)}[/]"
+    )
+    if meta.parent_session_id is not None:
+        console.print(f"[dim]parent: {escape(meta.parent_session_id)}[/]")
+
+    messages = await store.messages(session_id)
+    if not messages:
+        console.print("[dim]no messages[/]")
+    for message in messages:
+        console.print(f"[cyan]{message.role.value}[/] {escape(_message_excerpt(message))}")
+    return EXIT_OK
+
+
+async def _replay_session(
+    store: SqliteSessionStore, console: Console, session_id: str, fmt: str
+) -> int:
+    if not await store.exists(session_id):
+        console.print(f"[red]unknown session: {escape(session_id)}[/]")
+        return EXIT_FAILURE
+    async for event in store.read(session_id):
+        if fmt == "json":
+            # No rich here: `--format json` has to be byte-comparable with an event snapshot.
+            click.echo(event.to_json())
+            continue
+        line = event_line(event, show_reasoning=True)
+        if line is not None:
+            console.print(line)
+    return EXIT_OK
+
+
+def _message_excerpt(message: Message) -> str:
+    parts = [message.text()]
+    calls = message.tool_calls()
+    if calls:
+        parts.append("-> " + ", ".join(call.name for call in calls))
+    text = " ".join(part for part in parts if part).replace("\n", " ")
+    return text[:200] + ("..." if len(text) > 200 else "")
 
 
 if __name__ == "__main__":

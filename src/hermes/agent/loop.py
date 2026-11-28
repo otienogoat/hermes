@@ -16,6 +16,7 @@ import asyncio
 import difflib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from pydantic import ValidationError
@@ -56,12 +57,14 @@ from hermes.core.events import (
 )
 from hermes.core.logging import Logger
 from hermes.core.messages import Message, TextBlock, ToolCallBlock, ToolResultBlock
+from hermes.core.recall import SessionRecall
 from hermes.core.receipts import ReceiptStore
 from hermes.core.text import one_line, truncate_bytes
 from hermes.llm.parse import ParsedCall, StreamAccumulator
 from hermes.llm.retry import RetryPolicy, retry_stream
 from hermes.llm.transport import Transport
 from hermes.llm.types import ChatRequest
+from hermes.memory.store import MemoryStore
 from hermes.session.store import EventLog, SessionMeta, SessionStore
 from hermes.tools.base import ToolContext
 from hermes.tools.catalog import ToolCatalog
@@ -109,6 +112,9 @@ class AgentLoop:
         approval_handler: ApprovalHandler | None = None,
         clarify_handler: ClarifyHandler | None = None,
         receipts: ReceiptStore | None = None,
+        memory: MemoryStore | None = None,
+        memory_dir: Path | None = None,
+        recall: SessionRecall | None = None,
     ) -> None:
         self._transport = transport
         self._profile = profile
@@ -131,6 +137,9 @@ class AgentLoop:
         self._approval_handler = approval_handler
         self._clarify_handler = clarify_handler
         self._receipts = receipts
+        self._memory = memory
+        self._memory_dir = memory_dir
+        self._recall = recall
         self._states: dict[str, dict[str, object]] = {}
         self._interrupted: dict[str, str] = {}
 
@@ -516,6 +525,9 @@ class AgentLoop:
             state=self._states.setdefault(session_id, {}),
             clarify=self._clarify_handler,
             receipts=self._receipts,
+            memory=self._memory,
+            memory_dir=self._memory_dir,
+            recall=self._recall,
         )
         started = self._clock.monotonic()
         try:

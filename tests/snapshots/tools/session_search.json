@@ -1,0 +1,30 @@
+{
+  "function": {
+    "description": "Full-text search over every recorded message and tool result, across all sessions. Use it when the user refers to earlier work ('the fix we made last week') or before asking a question that may already have an answer.",
+    "name": "session_search",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 5,
+          "description": "Maximum hits to return (1-20).",
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Words to look for. All words must appear; punctuation is ignored.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

@@ -20,11 +20,13 @@ from hermes.context.prompt import SystemPromptBuilder
 from hermes.core.clock import FakeClock
 from hermes.core.events import AgentEvent
 from hermes.core.logging import NullLogger
+from hermes.core.recall import SessionRecall
 from hermes.core.receipts import ReceiptStore
 from hermes.core.result import Err, Ok, Result
 from hermes.llm.fake import FakeTransport, TurnScript
 from hermes.llm.retry import RetryPolicy
 from hermes.llm.tokens import HeuristicCounter
+from hermes.memory.store import MemoryStore
 from hermes.session.store import InMemoryEventLog, InMemorySessionStore
 from hermes.tools.base import ToolContext
 from hermes.tools.catalog import FakeProbe, ToolCatalog
@@ -78,6 +80,9 @@ def tool_context(
     config: ToolConfig | None = None,
     session_id: str = "ses_test",
     receipts: ReceiptStore | None = None,
+    memory: MemoryStore | None = None,
+    memory_dir: Path | None = None,
+    recall: SessionRecall | None = None,
 ) -> ToolContext:
     """A `ToolContext` for a tool unit test: temporary root, fake clock, no logger."""
     return ToolContext(
@@ -90,6 +95,9 @@ def tool_context(
         clock=FakeClock(),
         config=config or ToolConfig(),
         receipts=receipts,
+        memory=memory,
+        memory_dir=memory_dir,
+        recall=recall,
     )
 
 
@@ -130,6 +138,9 @@ def build_harness(
     default_text: str = "",
     detail: SchemaDetail = "summary",
     probe: FakeProbe | None = None,
+    memory: MemoryStore | None = None,
+    memory_dir: Path | None = None,
+    recall: SessionRecall | None = None,
 ) -> Harness:
     cfg = config or default_config()
     chosen = profile or cfg.profile("fake")
@@ -167,6 +178,9 @@ def build_harness(
         config_hash="test",
         approval_handler=approval_handler,
         clarify_handler=clarify_handler,
+        memory=memory,
+        memory_dir=memory_dir,
+        recall=recall,
     )
     return Harness(
         loop=loop,

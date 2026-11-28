@@ -129,6 +129,20 @@ class SessionConfig(BaseModel):
     cwd: Path = Path(".")
 
 
+class MemoryConfig(BaseModel):
+    """Where the markdown projections of durable memory are written (PLAN.md §0.5).
+
+    `project=False` keeps the database as the only artifact: the `memory` tool still reads and
+    writes, but nothing is rendered to disk. Useful when a project wants memory without files
+    appearing in a watched directory.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dir: Path = Path("~/.hermes/memory")
+    project: bool = True
+
+
 class Config(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -138,6 +152,7 @@ class Config(BaseModel):
     plugins: PluginPolicy = Field(default_factory=PluginPolicy)
     surface: SurfaceConfig = Field(default_factory=SurfaceConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
     def profile(self, name: str | None = None) -> LLMProfile:
         key = name or self.llm.default_profile
