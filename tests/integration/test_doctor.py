@@ -44,6 +44,7 @@ def test_doctor_reports_the_windows_block(tmp_path: Path) -> None:
 
 
 @pytest.mark.windows
+@pytest.mark.skipif(os.name != "nt", reason="PowerShell 5.1 is the Windows baseline")
 def test_doctor_asks_the_shell_for_its_version(tmp_path: Path) -> None:
     result = doctor(tmp_path, "--profile", "fake")
 

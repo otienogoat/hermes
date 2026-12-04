@@ -196,16 +196,24 @@ def test_closing_the_socket_denies_a_pending_approval(tmp_path: Path) -> None:
             ws.receive_json()
             client.post(f"/sessions/{session_id}/messages", json={"text": "run it"})
             frames_until(ws, event_type="control.approval_requested")
-        # Leaving the `with` disconnects; the server task resolves the approval as denied a tick
-        # later. Poll with a small sleep the disconnect watcher can actually run between reads.
-        deadline = time.monotonic() + 2.0
+        # Leaving the `with` disconnects. The surface either denies the pending future or, when the
+        # disconnect raced ahead of registration, refuses the request outright; the loop then emits
+        # `tool.denied`. Poll with a sleep so the loop task can run between reads.
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             events = client.get(f"/sessions/{session_id}/events").json()["events"]
             if any(item["type"] == "tool.denied" for item in events):
                 break
             time.sleep(0.02)
         else:
-            raise AssertionError("disconnect did not deny the approval")
+            handle = None if hub.hub is None else hub.hub.get(session_id)
+            state = {
+                "events": [item["type"] for item in events],
+                "pending": None if handle is None else handle.surface.pending_approvals(),
+                "subscribers": None if handle is None else handle.surface.has_subscribers(),
+                "pump_done": None if handle is None or handle.task is None else handle.task.done(),
+            }
+            raise AssertionError(f"disconnect did not deny the approval: {state}")
 
 
 def test_bad_bodies_and_unknown_sessions_are_typed_errors(tmp_path: Path) -> None:

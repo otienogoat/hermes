@@ -272,11 +272,13 @@ def create_app(service: SessionService) -> Starlette:
                 if frame.get("frame") == "closed":
                     return
         finally:
+            # TestClient closes a websocket by cancelling the app task, so cleanup must not depend
+            # on an await completing: unsubscribe and deny first, then reap the watcher.
             watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
             handle.surface.unsubscribe(subscriber)
             if not handle.surface.has_subscribers():
                 handle.surface.abandon_questions()
+            await asyncio.gather(watcher, return_exceptions=True)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:

@@ -101,8 +101,8 @@ out of every preset until the traversal matrix is green on both Windows and Linu
 though operators can name it explicitly. `cronjob_manage` ships in `coding_plus` and `full`, and its
 scheduler starts with `hermes serve` — a plain `hermes chat` run does not fire jobs. Three limits are
 deliberate and documented: a delegate runs read-only at depth 1 with its own iteration cap, the
-Docker backend has no daemon on this machine, so its tests skip while `hermes doctor` reports the
-configured backend, and `rg` is absent, so `search_files` runs its Python backend.
+Docker backend has no daemon on this machine, so its tests skip locally while CI runs the real
+boundary on Linux, and `rg` is absent, so `search_files` runs its Python backend.
 
 ## Development
 
@@ -118,6 +118,11 @@ mypy src
 
 Windows 11 is the reference platform: PowerShell 5.1, explicit UTF-8 decoding, `taskkill /T` for
 child trees. See `AGENTS.md` §3 before touching anything that spawns a process.
+
+CI (`.github/workflows/ci.yml`) runs the same gates on Windows and Linux. The Linux job deselects
+`windows`-marked tests; it is the first half of the traversal validation PLAN.md Q6 asks for. Both
+jobs also run the `slow` matrix: a real-uvicorn `hermes serve` end-to-end test, and — on Linux, where
+a daemon exists — the Docker `execute_code` boundary.
 
 ## License
 

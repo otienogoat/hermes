@@ -170,7 +170,7 @@ def test_docker_argv_is_pinned(tmp_path: Path) -> None:
         "--network",
         "none",
         "--mount",
-        "type=bind,source=C:\\work\\proj,target=/workspace",
+        f"type=bind,source={Path('C:/work/proj')},target=/workspace",
         "-w",
         "/workspace",
         IMAGE,

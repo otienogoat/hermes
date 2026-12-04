@@ -55,6 +55,7 @@ class ApiServerSurface(Surface):
         self._queue_size = queue_size
         self._session_id = ""
         self._closed = False
+        self._abandoned = False
         self._subscribers: set[Subscriber] = set()
         self._pending_clarify: dict[str, asyncio.Future[ClarifyAnswer]] = {}
         self._pending_approval: dict[str, asyncio.Future[ApprovalOutcome]] = {}
@@ -71,6 +72,7 @@ class ApiServerSurface(Surface):
     async def start(self, session_id: str) -> None:
         self._session_id = session_id
         self._closed = False
+        self._abandoned = False
 
     async def close(self) -> None:
         """Resolve everything the loop could still be waiting on, then close the queues."""
@@ -110,6 +112,8 @@ class ApiServerSurface(Surface):
     def subscribe(self) -> Subscriber:
         subscriber = Subscriber(queue=asyncio.Queue(maxsize=self._queue_size))
         self._subscribers.add(subscriber)
+        # A reconnecting client can answer again; only an empty room after a disconnect denies.
+        self._abandoned = False
         return subscriber
 
     def unsubscribe(self, subscriber: Subscriber) -> None:
@@ -153,7 +157,12 @@ class ApiServerSurface(Surface):
         return bool(self._subscribers)
 
     def abandon_questions(self) -> None:
-        """A disconnected client cannot answer: unanswered clarify, denied approval (§9.5)."""
+        """A disconnected client cannot answer: unanswered clarify, denied approval (§9.5).
+
+        The flag matters when the loop is between rendering an approval and registering its
+        future: without it, the disconnect clears an empty map and the later request waits forever.
+        """
+        self._abandoned = True
         for future in tuple(self._pending_clarify.values()):
             if not future.done():
                 future.set_result(ClarifyAnswer(answered=False, source="http"))
@@ -163,8 +172,12 @@ class ApiServerSurface(Surface):
                 approval.set_result(ApprovalOutcome.DENIED)
         self._pending_approval.clear()
 
+    def _unanswerable(self) -> bool:
+        """True when no client is present to answer a question this surface is about to ask."""
+        return self._closed or (self._abandoned and not self._subscribers)
+
     async def request_clarify(self, request: ClarifyRequest) -> ClarifyAnswer:
-        if not self._capabilities.clarify:
+        if not self._capabilities.clarify or self._unanswerable():
             return ClarifyAnswer(answered=False, source="http")
         question_id = request.question_id or ids.new_call_id()
         future: asyncio.Future[ClarifyAnswer] = asyncio.get_running_loop().create_future()
@@ -208,7 +221,7 @@ class ApiServerSurface(Surface):
         return None
 
     async def request_approval(self, request: ApprovalRequested) -> ApprovalOutcome:
-        if not self._capabilities.approval:
+        if not self._capabilities.approval or self._unanswerable():
             return ApprovalOutcome.DENIED
         future: asyncio.Future[ApprovalOutcome] = asyncio.get_running_loop().create_future()
         self._pending_approval[request.call_id] = future

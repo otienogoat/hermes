@@ -309,7 +309,6 @@ hermes/
 │   │   └── render.py              # MEMORY.md / USER.md / SOUL.md projections
 │   │
 │   ├── session/
-│   │   ├── state.py               # SessionState (dataclass with real fields)
 │   │   ├── store.py               # SessionStore + SessionIndex protocols, SessionSummary
 │   │   ├── sqlite.py              # SqliteSessionStore (messages, events, FTS)
 │   │   ├── schema.sql             # DDL (§3.6) + the `LIKE` fallback table
@@ -2074,7 +2073,7 @@ divergence is intentional:
 | Async functions returning generators | `async def` returning a list, awaited twice | `async def` + `AsyncIterator` | §1, §3 |
 | Retry ownership | Inside the stream loop | Pre-first-chunk only, separate module | §4.5 |
 | Error surface | `except Exception: print(...)` | Typed exceptions + `Error` event | §4.6, §3.4 |
-| Message storage | `_messages: list = []` annotation only | Explicit `SessionState` fields | §3, `session/state.py` (M3; M1 proves the rule with `InMemorySessionStore`) |
+| Message storage | `_messages: list = []` annotation only | Per-session storage in the store | §3, `session/store.py` (M3; M1 proves the rule with `InMemorySessionStore`) |
 | Model selection | Literal in two files | One config field | §4.9 |
 | Path safety | `os.path.join` | `RootedPathPolicy` | §7.7 |
 | Token counting | Re-encoded every turn | Cached `TokenCounter` | §4.8 |
@@ -2298,9 +2297,14 @@ stores `content` and `tool_calls` as separate nullable fields with no link.
 # context/compact.py
 class CompactionStrategy(ABC):
     @abstractmethod
-    async def compact(self, state: SessionState, *, budget: int) -> CompactionResult: ...
+    async def plan(
+        self,
+        history: Sequence[IndexedMessage],
+        *,
+        budget: int,
+        counter: TokenCounter,
+    ) -> CompactionPlan | None: ...
 
-@dataclass(frozen=True, slots=True)
 class ForkChildStrategy(CompactionStrategy):
     """Summarize the oldest N messages into a child session; parent keeps a pointer."""
     keep_recent_turns: int = 6
@@ -2364,6 +2368,11 @@ Markers, registered in `pyproject.toml`:
 
 Default invocation: `pytest -m "not live and not slow"`. CI runs that, plus `ruff check` and
 `mypy src`. A `live` failure never blocks a merge; it blocks a release.
+
+`slow` is where the process-level checks live. `tests/e2e/test_serve_uvicorn.py` starts the CLI as a
+child process, binds a loopback port, and drives REST plus a real WebSocket — the uvicorn lifespan,
+socket, and transport that `TestClient` bypasses. It uses real time and loopback sockets, hence the
+marker. The Docker `execute_code` boundary is likewise `slow` and runs only where a daemon exists.
 
 ### 11.2 Fixtures
 
@@ -2872,7 +2881,9 @@ until a shared budget exists.
 Subprocess-with-restrictions vs Docker vs a WASM runtime. Subprocess is not a sandbox on Windows
 (job objects help but do not stop file reads); Docker is absent on this machine. Recommendation:
 ship Docker-only in M7, and keep `execute_code` out of every preset until the traversal matrix is
-green on both Linux and Windows.
+green on both Linux and Windows. The CI workflow now runs the subprocess traversal matrix on Linux
+and a real Docker-daemon boundary test (`tests/integration/test_docker_execute_code.py`); a green
+run on both is the evidence that closes this question and lets `execute_code` join a preset.
 
 ### Q7 — Provider fallback *(open, low risk)*
 
@@ -2929,7 +2940,7 @@ Revisit only if plugins are shared across machines.
 | `surfaces/base.py`, `surfaces/cli/*` | §9 | M1 |
 | `main.py` | §9.3 | M1 |
 | `tools/builtin/{write_file,apply_patch,list_dir,search_files,terminal,process_manage}.py` | §6.1 | M2 |
-| `session/{state,store,sqlite}.py`, `schema.sql` | §3.6 | M2–M3 |
+| `session/{store,sqlite}.py`, `schema.sql` | §3.6 | M2–M3 |
 | `memory/{store,sqlite,render}.py` | §8.2 | M3 |
 | `context/{manager,prompt,compact}.py` | §10 | M2, M4 |
 | `tools/builtin/{web_fetch,web_search,memory,session_search}.py` | §6.1 | M3–M4 |

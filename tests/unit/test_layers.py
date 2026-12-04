@@ -205,3 +205,49 @@ def test_no_time_sleep_outside_clock() -> None:
         if path.name == "clock.py":
             continue
         assert "time.sleep(" not in path.read_text(encoding="utf-8"), f"{path.name} sleeps"
+
+
+def test_provider_sdk_is_confined_to_llm() -> None:
+    """Rule 3: `agent/`, `tools/`, `context/` and `surfaces/` speak `core.messages`, never openai.
+
+    The transport is the only module allowed to know the provider's object model, which is what
+    makes swapping providers an edit in one directory instead of a hunt through the agent.
+    """
+    for path in source_files():
+        if layer_of(path) == "llm":
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "import openai" not in text and "from openai" not in text, (
+            f"{path.relative_to(SRC)} imports the provider SDK; use core.messages instead"
+        )
+
+
+def test_no_mutable_default_arguments() -> None:
+    """A list/dict/set default is shared across calls, the class-level bug in function form.
+
+    `field(default_factory=...)` is the supported pattern and is not flagged: only a literal or a
+    bare `list()` / `dict()` / `set()` call creates the shared object (AGENTS.md §2).
+    """
+    mutable_nodes = (ast.List, ast.Dict, ast.Set)
+    mutable_calls = {"list", "dict", "set"}
+    for path in source_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            defaults = [*node.args.defaults, *node.args.kw_defaults]
+            for default in defaults:
+                if default is None:
+                    continue
+                if isinstance(default, mutable_nodes):
+                    raise AssertionError(
+                        f"{path.relative_to(SRC)}:{node.lineno} has a mutable default"
+                    )
+                if (
+                    isinstance(default, ast.Call)
+                    and isinstance(default.func, ast.Name)
+                    and default.func.id in mutable_calls
+                ):
+                    raise AssertionError(
+                        f"{path.relative_to(SRC)}:{node.lineno} builds a mutable default"
+                    )

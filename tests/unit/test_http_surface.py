@@ -92,6 +92,50 @@ async def test_close_denies_a_pending_approval() -> None:
     assert await task is ApprovalOutcome.DENIED
 
 
+async def test_a_question_after_the_last_subscriber_left_is_answered_immediately() -> None:
+    """The disconnect may land between rendering the request and awaiting the future."""
+    surface = ApiServerSurface()
+    await surface.start("ses_1")
+    surface.unsubscribe(surface.subscribe())
+    surface.abandon_questions()
+
+    answer = await surface.request_clarify(ClarifyRequest(question="Which?"))
+    assert answer.answered is False
+    assert answer.source == "http"
+    assert await surface.request_approval(
+        ApprovalRequested(
+            call_id="cal_1",
+            name="terminal",
+            reason="destructive",
+            preview="echo hi",
+            options=("approve", "deny"),
+        )
+    ) is ApprovalOutcome.DENIED
+
+
+async def test_a_reconnecting_client_rearms_questions() -> None:
+    surface = ApiServerSurface()
+    await surface.start("ses_1")
+    surface.unsubscribe(surface.subscribe())
+    surface.abandon_questions()
+    surface.subscribe()
+
+    task = asyncio.create_task(
+        surface.request_approval(
+            ApprovalRequested(
+                call_id="cal_1",
+                name="terminal",
+                reason="destructive",
+                preview="echo hi",
+                options=("approve", "deny"),
+            )
+        )
+    )
+    await asyncio.sleep(0)
+    assert surface.resolve_approval("cal_1", ApprovalOutcome.APPROVED) is True
+    assert await task is ApprovalOutcome.APPROVED
+
+
 async def test_approval_is_resolved_by_call_id() -> None:
     surface = ApiServerSurface()
     await surface.start("ses_1")

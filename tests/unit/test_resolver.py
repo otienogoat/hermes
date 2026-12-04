@@ -71,6 +71,21 @@ def test_minimal_preset_is_a_subset_of_coding() -> None:
     assert set(minimal.names) <= set(coding.names)
 
 
+def test_execute_code_stays_out_of_every_preset_until_q6_closes() -> None:
+    """PLAN.md Q6: code execution is opt-in until the traversal matrix is green on Linux too."""
+    for preset in ToolPreset:
+        assert "execute_code" not in PRESETS[preset], preset.value
+
+
+def test_cronjob_manage_ships_only_in_coding_plus_and_full() -> None:
+    """The scheduler runs under `serve`; a smaller preset should not spend schema budget on it."""
+    assert "cronjob_manage" not in PRESETS[ToolPreset.MINIMAL]
+    assert "cronjob_manage" not in PRESETS[ToolPreset.MINIMAL_PLUS]
+    assert "cronjob_manage" not in PRESETS[ToolPreset.CODING]
+    assert "cronjob_manage" in PRESETS[ToolPreset.CODING_PLUS]
+    assert "cronjob_manage" in PRESETS[ToolPreset.FULL]
+
+
 def test_shipped_catalog_still_resolves_baseline() -> None:
     catalog = discover()
     resolution = ToolsetResolver(catalog, HeuristicCounter()).resolve(
