@@ -1,0 +1,30 @@
+{
+  "function": {
+    "description": "Searches the configured provider and returns up to `limit` results as title, URL, and snippet. Use web_fetch to read a result. A search with no hits is a successful empty result, not an error.",
+    "name": "web_search",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 5,
+          "description": "Maximum results to return (1-10).",
+          "maximum": 10,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "description": "What to search for. Prefer a few precise words over a sentence.",
+          "maxLength": 300,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

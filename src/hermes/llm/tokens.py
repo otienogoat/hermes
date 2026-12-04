@@ -11,7 +11,7 @@ import math
 
 from hermes.core.tokens import DEFAULT_MAX_ENTRIES, TokenCounter
 
-__all__ = ["HeuristicCounter", "TiktokenCounter", "build_counter"]
+__all__ = ["HFTokenizerCounter", "HeuristicCounter", "TiktokenCounter", "build_counter"]
 
 
 class HeuristicCounter(TokenCounter):
@@ -56,12 +56,49 @@ class TiktokenCounter(TokenCounter):
         return len(self._encoding.encode(text, disallowed_special=()))
 
 
-def build_counter(tokenizer: str) -> TokenCounter:
+class HFTokenizerCounter(TokenCounter):
+    """Exact for a local Hugging Face tokenizer. Requires the optional ``hf`` extra.
+
+    `local_files_only=True` is deliberate: counting tokens happens on every turn, and a counter
+    that downloads a tokenizer mid-session would turn a context check into a network call.
+    """
+
+    name = "hf"
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+        local_files_only: bool = True,
+    ) -> None:
+        super().__init__(max_entries=max_entries)
+        try:
+            from transformers import AutoTokenizer
+        except ImportError as exc:  # pragma: no cover - depends on optional extra
+            raise RuntimeError(
+                "HFTokenizerCounter requires the 'hf' extra: pip install 'hermes[hf]'"
+            ) from exc
+        self._tokenizer = AutoTokenizer.from_pretrained(
+            model_id, local_files_only=local_files_only
+        )
+
+    def _count(self, text: str) -> int:
+        if not text:
+            return 0
+        return len(self._tokenizer.encode(text, add_special_tokens=False))
+
+
+def build_counter(tokenizer: str, *, hf_model: str | None = None) -> TokenCounter:
     """Selection is driven by the profile's declared tokenizer, never by guesswork (§A0.7)."""
     match tokenizer:
         case "heuristic" | "cohere":
             return HeuristicCounter()
         case "cl100k_base" | "o200k_base":
             return TiktokenCounter(tokenizer)
+        case "hf":
+            if hf_model is None:
+                raise RuntimeError("tokenizer 'hf' requires hf_model")
+            return HFTokenizerCounter(hf_model)
         case _:
             return HeuristicCounter()

@@ -51,6 +51,7 @@ class ToolErrorCode(StrEnum):
     TOOL_CRASHED = "tool_crashed"
     OUTPUT_TOO_LARGE = "output_too_large"
     NOT_INTERACTIVE = "not_interactive"
+    INCOMPLETE = "incomplete"
 
 
 @dataclass(frozen=True, slots=True)

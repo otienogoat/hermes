@@ -1,0 +1,56 @@
+{
+  "function": {
+    "description": "Manages jobs that a background scheduler fires while `hermes serve` is running. A job runs its prompt in a fresh child session and records a receipt before and after. Schedules are 'every:<n><s|m|h|d>' or five cron fields. Creating a job does not run it immediately; the first fire is the next matching time. Jobs are visible only to the session that created them.",
+    "name": "cronjob_manage",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "create, list, delete, pause, resume, or read receipts for a job.",
+          "enum": [
+            "create",
+            "list",
+            "delete",
+            "pause",
+            "resume",
+            "receipts"
+          ],
+          "type": "string"
+        },
+        "job": {
+          "default": null,
+          "description": "Job id returned by create. Required for delete/pause/resume/receipts.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "default": null,
+          "description": "Short label. Required when action=create.",
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        },
+        "prompt": {
+          "default": null,
+          "description": "Message to run when the job fires. Required when action=create.",
+          "maxLength": 8000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "schedule": {
+          "default": null,
+          "description": "Required when action=create. 'every:30m' or five cron fields such as '0 9 * * 1-5' (minute hour day-of-month month day-of-week).",
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

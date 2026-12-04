@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Self, TypeVar
 
 from hermes.core.clock import Clock
+from hermes.core.cron import CronJob, CronReceipt
 from hermes.core.events import AgentEvent
 from hermes.core.messages import Message
 from hermes.core.recall import RecallHit, RecallKind, indexable_event_text
@@ -32,6 +33,7 @@ SEARCH_SCHEMA_PATH = Path(__file__).with_name("search.sql")
 RECEIPT_MAX_ROWS = 64
 RECEIPT_MAX_AGE_DAYS = 7
 RECEIPT_MAX_BYTES = 200_000
+CRON_RECEIPT_MAX_ROWS = 64
 SEARCH_MAX_BODY_CHARS = 32_000
 SEARCH_MAX_TERMS = 8
 SEARCH_SNIPPET_TOKENS = 12
@@ -65,9 +67,12 @@ class SqliteSessionStore:
             raise SessionStoreError(str(exc)) from exc
 
     async def close(self) -> None:
-        connection, self._connection = self._connection, None
-        if connection is not None:
-            await asyncio.to_thread(connection.close)
+        # Take the statement lock: `connection.close()` from another thread while a write is in
+        # flight is a use-after-close on the native handle (an access violation on Windows).
+        async with self._lock:
+            connection, self._connection = self._connection, None
+            if connection is not None:
+                await asyncio.to_thread(connection.close)
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -135,10 +140,32 @@ class SqliteSessionStore:
 
     async def messages(self, session_id: str) -> tuple[Message, ...]:
         rows = await self._all(
-            "SELECT message_json FROM messages WHERE session_id = ? ORDER BY id",
+            "SELECT m.message_json FROM messages m JOIN sessions s ON s.session_id = m.session_id "
+            "WHERE m.session_id = ? AND m.id > s.compacted_upto ORDER BY m.id",
             (session_id,),
         )
         return tuple(_message_from_json(str(row["message_json"])) for row in rows)
+
+    async def messages_with_positions(
+        self, session_id: str
+    ) -> tuple[tuple[int, Message], ...]:
+        """`(row id, message)` for the working set, oldest first. Compaction plans in these."""
+        rows = await self._all(
+            "SELECT m.id, m.message_json FROM messages m "
+            "JOIN sessions s ON s.session_id = m.session_id "
+            "WHERE m.session_id = ? AND m.id > s.compacted_upto ORDER BY m.id",
+            (session_id,),
+        )
+        return tuple(
+            (int(row["id"]), _message_from_json(str(row["message_json"]))) for row in rows
+        )
+
+    async def set_compacted_upto(self, session_id: str, position: int) -> None:
+        """Move the marker forward, never back: a later compaction must not resurrect old rows."""
+        await self._write(
+            "UPDATE sessions SET compacted_upto = MAX(compacted_upto, ?) WHERE session_id = ?",
+            (position, session_id),
+        )
 
     async def list_sessions(self, *, limit: int = 20) -> tuple[SessionSummary, ...]:
         rows = await self._all(
@@ -391,6 +418,115 @@ class SqliteSessionStore:
         )
         return tuple(_receipt_from_row(row) for row in rows)
 
+    # ------------------------------------------------------------------ CronStore
+
+    async def save_job(self, job: CronJob) -> None:
+        await self._write(
+            "INSERT INTO cron_jobs (job_id, session_id, name, schedule, prompt, created_at, "
+            "next_run_at, enabled, last_run_at, last_receipt_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(job_id) DO UPDATE SET name = excluded.name, "
+            "schedule = excluded.schedule, prompt = excluded.prompt, "
+            "next_run_at = excluded.next_run_at, enabled = excluded.enabled, "
+            "last_run_at = excluded.last_run_at, last_receipt_id = excluded.last_receipt_id",
+            (
+                job.job_id,
+                job.session_id,
+                job.name,
+                job.schedule,
+                job.prompt,
+                job.created_at.isoformat(),
+                job.next_run_at.isoformat(),
+                int(job.enabled),
+                job.last_run_at.isoformat() if job.last_run_at is not None else None,
+                job.last_receipt_id,
+            ),
+        )
+
+    async def get_job(self, job_id: str) -> CronJob | None:
+        row = await self._one("SELECT * FROM cron_jobs WHERE job_id = ?", (job_id,))
+        return None if row is None else _cron_job_from_row(row)
+
+    async def list_jobs(self, *, session_id: str | None = None) -> tuple[CronJob, ...]:
+        if session_id is None:
+            rows = await self._all(
+                "SELECT * FROM cron_jobs ORDER BY created_at DESC, job_id DESC", ()
+            )
+        else:
+            rows = await self._all(
+                "SELECT * FROM cron_jobs WHERE session_id = ? "
+                "ORDER BY created_at DESC, job_id DESC",
+                (session_id,),
+            )
+        return tuple(_cron_job_from_row(row) for row in rows)
+
+    async def delete_job(self, job_id: str) -> bool:
+        def delete(connection: sqlite3.Connection) -> int:
+            connection.execute("DELETE FROM cron_receipts WHERE job_id = ?", (job_id,))
+            cursor = connection.execute("DELETE FROM cron_jobs WHERE job_id = ?", (job_id,))
+            connection.commit()
+            return int(cursor.rowcount)
+
+        return await self._call(delete) > 0
+
+    async def due_jobs(self, now: datetime) -> tuple[CronJob, ...]:
+        rows = await self._all(
+            "SELECT * FROM cron_jobs WHERE enabled = 1 AND next_run_at <= ? "
+            "ORDER BY next_run_at, job_id",
+            (now.isoformat(),),
+        )
+        return tuple(_cron_job_from_row(row) for row in rows)
+
+    async def record_receipt(self, receipt: CronReceipt) -> None:
+        def insert(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "INSERT OR REPLACE INTO cron_receipts "
+                "(receipt_id, job_id, session_id, fired_at, finished_at, child_session_id, error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    receipt.receipt_id,
+                    receipt.job_id,
+                    receipt.session_id,
+                    receipt.fired_at.isoformat(),
+                    receipt.finished_at.isoformat()
+                    if receipt.finished_at is not None
+                    else None,
+                    receipt.child_session_id,
+                    receipt.error,
+                ),
+            )
+            connection.execute(
+                "DELETE FROM cron_receipts WHERE job_id = ? AND receipt_id NOT IN "
+                "(SELECT receipt_id FROM cron_receipts WHERE job_id = ? "
+                "ORDER BY fired_at DESC, receipt_id DESC LIMIT ?)",
+                (receipt.job_id, receipt.job_id, CRON_RECEIPT_MAX_ROWS),
+            )
+            connection.commit()
+
+        await self._call(insert)
+
+    async def finish_receipt(
+        self,
+        receipt_id: str,
+        *,
+        finished_at: datetime,
+        child_session_id: str | None,
+        error: str | None,
+    ) -> None:
+        await self._write(
+            "UPDATE cron_receipts SET finished_at = ?, child_session_id = ?, error = ? "
+            "WHERE receipt_id = ?",
+            (finished_at.isoformat(), child_session_id, error, receipt_id),
+        )
+
+    async def list_receipts(self, job_id: str, *, limit: int = 10) -> tuple[CronReceipt, ...]:
+        rows = await self._all(
+            "SELECT * FROM cron_receipts WHERE job_id = ? "
+            "ORDER BY fired_at DESC, receipt_id DESC LIMIT ?",
+            (job_id, max(1, limit)),
+        )
+        return tuple(_cron_receipt_from_row(row) for row in rows)
+
     # ------------------------------------------------------------------ internals
 
     def _open(self) -> sqlite3.Connection:
@@ -402,6 +538,7 @@ class SqliteSessionStore:
         if str(self._path) != ":memory:":
             connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        _migrate(connection)
         # Commit the base schema before attempting FTS5: on 3.12+ `executescript` no longer
         # commits implicitly, and a failed CREATE VIRTUAL TABLE must not take `search_fallback`
         # down with it.
@@ -483,7 +620,14 @@ class SqliteSessionStore:
     async def _call(self, work: Callable[[sqlite3.Connection], T]) -> T:
         async with self._lock:
             connection = self._require()
-            return await asyncio.to_thread(work, connection)
+            future = asyncio.get_running_loop().run_in_executor(None, work, connection)
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                # A thread cannot be cancelled. Hold the lock until the native call finishes so
+                # `close()` cannot free the connection underneath it (an access violation).
+                await asyncio.shield(future)
+                raise
 
     async def _write(self, sql: str, parameters: tuple[object, ...]) -> None:
         def write(connection: sqlite3.Connection) -> None:
@@ -531,6 +675,48 @@ def _receipt_from_row(row: sqlite3.Row) -> ProcessReceipt:
         exit_code=int(exit_code) if exit_code is not None else None,
         output_bytes=int(row["output_bytes"]),
     )
+
+
+def _cron_job_from_row(row: sqlite3.Row) -> CronJob:
+    last_run = row["last_run_at"]
+    return CronJob(
+        job_id=str(row["job_id"]),
+        session_id=str(row["session_id"]),
+        name=str(row["name"]),
+        schedule=str(row["schedule"]),
+        prompt=str(row["prompt"]),
+        created_at=datetime.fromisoformat(str(row["created_at"])),
+        next_run_at=datetime.fromisoformat(str(row["next_run_at"])),
+        enabled=bool(row["enabled"]),
+        last_run_at=datetime.fromisoformat(str(last_run)) if last_run is not None else None,
+        last_receipt_id=(
+            str(row["last_receipt_id"]) if row["last_receipt_id"] is not None else None
+        ),
+    )
+
+
+def _cron_receipt_from_row(row: sqlite3.Row) -> CronReceipt:
+    finished = row["finished_at"]
+    child = row["child_session_id"]
+    error = row["error"]
+    return CronReceipt(
+        receipt_id=str(row["receipt_id"]),
+        job_id=str(row["job_id"]),
+        session_id=str(row["session_id"]),
+        fired_at=datetime.fromisoformat(str(row["fired_at"])),
+        finished_at=datetime.fromisoformat(str(finished)) if finished is not None else None,
+        child_session_id=str(child) if child is not None else None,
+        error=str(error) if error is not None else None,
+    )
+
+
+def _migrate(connection: sqlite3.Connection) -> None:
+    """Add columns an older database is missing. `CREATE TABLE IF NOT EXISTS` cannot do this."""
+    columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(sessions)")}
+    if "compacted_upto" not in columns:
+        connection.execute(
+            "ALTER TABLE sessions ADD COLUMN compacted_upto INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def _enable_fts(connection: sqlite3.Connection) -> bool:

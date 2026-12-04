@@ -1,0 +1,28 @@
+{
+  "function": {
+    "description": "Performs one HTTP GET and returns the status, content type, and body. HTML is converted to readable text unless extract_text is false. There is no JavaScript execution and no authentication, so pages that need either will look empty or incomplete. Non-2xx statuses are normal results, not errors.",
+    "name": "web_fetch",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "extract_text": {
+          "default": true,
+          "description": "Convert an HTML response to readable text. False returns the raw body.",
+          "type": "boolean"
+        },
+        "url": {
+          "description": "Absolute http:// or https:// URL to fetch.",
+          "maxLength": 2000,
+          "minLength": 8,
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

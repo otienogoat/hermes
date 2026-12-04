@@ -1,0 +1,31 @@
+{
+  "function": {
+    "description": "Skills are project-authored instructions stored at `<skills.dir>/<name>/SKILL.md`. Call with action=list to discover them, then action=load and a name to read one. The body becomes part of your context; nothing is executed and nothing outside the project can be read.",
+    "name": "skill",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "default": "list",
+          "description": "list the skills in this project, or load one by name.",
+          "enum": [
+            "list",
+            "load"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "default": null,
+          "description": "Skill directory name. Required when action=load.",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

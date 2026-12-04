@@ -19,7 +19,7 @@ import pytest
 from hermes.agent.approval import ApprovalPolicy
 from hermes.core.events import SessionEnded, ToolFailed, ToolResult
 from hermes.llm.fake import ScriptedCall, TurnScript
-from tests.helpers import build_harness
+from tests.helpers import build_harness, wide_profile
 
 pytestmark = [
     pytest.mark.windows,
@@ -93,7 +93,12 @@ async def test_agent_patches_a_failing_file_and_runs_the_test_green(tmp_path: Pa
         TurnScript(text="The test is green."),
     ]
 
-    harness = build_harness(tmp_path, script, approval=ApprovalPolicy(default="allow"))
+    harness = build_harness(
+        tmp_path,
+        script,
+        approval=ApprovalPolicy(default="allow"),
+        profile=wide_profile(),
+    )
     events = await harness.send("Make test_calc.py pass.")
 
     failures = [event.payload for event in events if isinstance(event.payload, ToolFailed)]

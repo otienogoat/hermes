@@ -118,15 +118,15 @@ def test_summary_detail_shortens_descriptions() -> None:
     assert all(set(spec) == {"type"} for spec in properties.values())
 
 
-def test_plugin_allowlist_is_reported_as_deferred() -> None:
+def test_an_allowlisted_plugin_with_no_manifest_is_reported() -> None:
     from tests.helpers import expect_ok
 
     catalog = expect_ok(ToolCatalog.discover(FakeProbe(), plugin_allowlist=["my_plugin"]))
     assert isinstance(catalog, ToolCatalog)
-    assert any(problem.code == "plugins_deferred" for problem in catalog.problems())
+    assert any(problem.code == "plugin_unknown" for problem in catalog.problems())
 
 
-def test_no_plugins_suppresses_the_deferred_notice() -> None:
+def test_no_plugins_suppresses_the_plugin_scan() -> None:
     from tests.helpers import expect_ok
 
     catalog = expect_ok(

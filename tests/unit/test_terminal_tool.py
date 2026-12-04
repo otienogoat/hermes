@@ -11,10 +11,14 @@ from pathlib import Path
 import pytest
 
 from hermes.agent.loop import _approval_subject
-from hermes.tools.builtin.terminal import Terminal
+from hermes.core.result import Err, Result
+from hermes.tools.builtin.terminal import Terminal, TerminalArgs
 from hermes.tools.catalog import FakeProbe
+from hermes.tools.spec import ToolErrorCode, ToolFailure
 from hermes.tools.terminal import local
+from hermes.tools.terminal.base import TerminalBackend
 from hermes.tools.terminal.local import resolve_shell
+from tests.helpers import tool_context
 
 
 def test_spec_is_destructive_and_subject_is_the_command() -> None:
@@ -80,3 +84,21 @@ def test_approval_subject_comes_from_the_named_argument() -> None:
     assert _approval_subject("command", {"command": 3}) is None
     assert _approval_subject("command", {}) is None
     assert _approval_subject(None, {"command": "git status"}) is None
+
+
+async def test_a_backend_that_cannot_be_built_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The factory's `Err` is a tool failure, never a crash: the model gets the binary's name."""
+
+    def failing(*args: object, **kwargs: object) -> Result[TerminalBackend, ToolFailure]:
+        return Err(ToolFailure(ToolErrorCode.UNAVAILABLE, "docker not found"))
+
+    monkeypatch.setattr("hermes.tools.builtin.terminal.build_backend", failing)
+
+    output = await Terminal().run(tool_context(tmp_path), TerminalArgs(command="echo hi"))
+
+    assert not output.ok
+    assert output.failure is not None
+    assert output.failure.code == "unavailable"
+    assert "docker not found" in output.failure.message

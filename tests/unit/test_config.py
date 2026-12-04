@@ -167,3 +167,16 @@ def test_valid_profile_reports_nothing() -> None:
         native_tool_calls=True,
     )
     assert validate_profile(profile, caps) == []
+
+
+def test_hf_tokenizer_requires_a_model() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        LLMProfile(
+            transport="local", model="m", context_window=4096, tokenizer="hf"
+        )
+    assert "hf_model" in str(excinfo.value)
+
+
+def test_web_defaults_are_on_but_configurable_off() -> None:
+    assert default_config().tools.web.search_provider == "duckduckgo"
+    assert default_config().tools.web.fetch_timeout_s > 0

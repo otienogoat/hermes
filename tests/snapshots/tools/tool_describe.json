@@ -1,0 +1,23 @@
+{
+  "function": {
+    "description": "Given a qualified `server/tool` name from tool_search, return its summary and input schema so the arguments can be built correctly. Read-only.",
+    "name": "tool_describe",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Qualified name, server/tool.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

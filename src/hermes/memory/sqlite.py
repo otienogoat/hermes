@@ -48,9 +48,11 @@ class SqliteMemoryStore:
             raise MemoryStoreError(str(exc)) from exc
 
     async def close(self) -> None:
-        connection, self._connection = self._connection, None
-        if connection is not None:
-            await asyncio.to_thread(connection.close)
+        # Serialize with in-flight statements: closing the native handle under a writer crashes.
+        async with self._lock:
+            connection, self._connection = self._connection, None
+            if connection is not None:
+                await asyncio.to_thread(connection.close)
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -127,7 +129,14 @@ class SqliteMemoryStore:
     async def _call(self, work: Callable[[sqlite3.Connection], T]) -> T:
         async with self._lock:
             connection = self._require()
-            return await asyncio.to_thread(work, connection)
+            future = asyncio.get_running_loop().run_in_executor(None, work, connection)
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                # Same rule as the session store: a cancelled coroutine must not release the
+                # connection while its worker thread is still using it.
+                await asyncio.shield(future)
+                raise
 
     async def _one(self, sql: str, parameters: tuple[object, ...]) -> sqlite3.Row | None:
         return await self._call(lambda connection: connection.execute(sql, parameters).fetchone())

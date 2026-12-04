@@ -64,12 +64,35 @@ tools:
   max_output_bytes: 65536
   search_backend: auto
   shell: auto
+  web:
+    fetch_timeout_s: 20
+    max_fetch_bytes: 2097152
+    user_agent: hermes/0.1
+    search_provider: duckduckgo      # none disables web_search without touching presets
+    search_endpoint: https://html.duckduckgo.com/html/
+  terminal:
+    backend: local                   # local | ssh | docker
+    ssh_port: 22
+    ssh_options: []
+    # ssh_target: user@host          # required when backend: ssh
+    # docker_image: alpine:3         # required when backend: docker
+  code:
+    backend: docker                  # docker | subprocess (subprocess is not a sandbox)
+    docker_image: python:3.12-slim
+    tmp_size_mb: 64
+  skills:
+    dir: skills                      # relative to the project root; sandbox-checked
+    max_skill_bytes: 65536
 
 plugins:
   allow: []
   dirs: ["~/.hermes/plugins"]
   no_plugins: false
   allow_entry_points: false
+
+mcp:
+  # A server is only started when its name is also in plugins.allow; --no-plugins disables both.
+  servers: []
 
 surface:
   kind: cli

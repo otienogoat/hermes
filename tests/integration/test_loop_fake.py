@@ -19,10 +19,11 @@ from hermes.core.events import (
     ToolDenied,
     ToolFailed,
     ToolResult,
+    ToolStarted,
 )
 from hermes.llm.errors import RateLimitError
 from hermes.llm.fake import ScriptedCall, TurnScript
-from tests.helpers import Harness, build_harness
+from tests.helpers import Harness, build_harness, wide_profile
 
 
 def payload_kinds(events: list[AgentEvent]) -> list[str]:
@@ -374,3 +375,91 @@ async def test_event_sequence_is_gap_free_for_many_turns(tmp_path: Path, turns: 
     events = await harness.send("go")
     assert_gap_free(events)
     assert_one_terminal_per_call(events)
+
+
+def parallel_profile():
+    """A window where the `coding` preset fits.
+
+    The shipped fake profile is 8k and the resolver caps it at six tools, which drops
+    `search_files`; a parallel batch scripted there would be a call the model was never offered, and
+    the loop now refuses those (M5's enablement gate).
+    """
+    return wide_profile().model_copy(update={"parallel_tool_calls": True})
+
+
+async def test_parallel_batch_emits_all_starts_before_any_result(tmp_path: Path) -> None:
+    """With every call `concurrency_safe`, the turn runs as one batch (PLAN.md §5.5)."""
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("beta\n", encoding="utf-8")
+    calls = (
+        ScriptedCall("search_files", {"pattern": "alpha"}, call_id="cal_1"),
+        ScriptedCall("search_files", {"pattern": "beta"}, call_id="cal_2"),
+    )
+    harness = build_harness(
+        tmp_path,
+        [TurnScript(tool_calls=calls), TurnScript(text="done")],
+        profile=parallel_profile(),
+        approval=ApprovalPolicy(default="allow"),
+    )
+
+    events = await harness.send("go")
+
+    kinds = payload_kinds(events)
+    starts = [index for index, kind in enumerate(kinds) if kind == "tool.started"]
+    results = [index for index, kind in enumerate(kinds) if kind == "tool.result"]
+    assert len(starts) == 2
+    assert len(only(events, ToolStarted)) == 2
+    assert max(starts) < min(results)
+    assert [event.payload.call_id for event in only(events, ToolResult)] == ["cal_1", "cal_2"]  # type: ignore[union-attr]
+
+
+async def test_one_unsafe_sibling_makes_the_turn_sequential(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    calls = (
+        ScriptedCall("search_files", {"pattern": "alpha"}, call_id="cal_1"),
+        ScriptedCall("read_file", {"path": "a.txt"}, call_id="cal_2"),
+    )
+    harness = build_harness(
+        tmp_path,
+        [TurnScript(tool_calls=calls), TurnScript(text="done")],
+        profile=parallel_profile(),
+        approval=ApprovalPolicy(default="allow"),
+    )
+
+    events = await harness.send("go")
+
+    kinds = payload_kinds(events)
+    first_result = kinds.index("tool.result")
+    second_start = kinds.index("tool.started", kinds.index("tool.started") + 1)
+    assert first_result < second_start
+    assert [event.payload.call_id for event in only(events, ToolResult)] == ["cal_1", "cal_2"]  # type: ignore[union-attr]
+
+
+async def test_a_catalogued_tool_outside_the_resolved_set_is_refused(tmp_path: Path) -> None:
+    """A tool the window dropped cannot be run by naming it (M5's enablement gate).
+
+    The fake profile is 8k, where the resolver caps the tool set at six and drops `search_files`.
+    The model was therefore never offered it; the loop must say so rather than execute a tool whose
+    schema was withheld. This is also what makes a delegate read-only at the execution layer, not
+    only at the schema layer.
+    """
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    harness = build_harness(
+        tmp_path,
+        [
+            TurnScript(
+                tool_calls=(ScriptedCall("search_files", {"pattern": "alpha"}, call_id="cal_1"),)
+            ),
+            TurnScript(text="done"),
+        ],
+        approval=ApprovalPolicy(default="allow"),
+    )
+
+    events = await harness.send("go")
+
+    failures = [event.payload for event in only(events, ToolFailed)]
+    assert failures, "the dropped tool must fail, not run"
+    assert failures[0].error_code == "unavailable"  # type: ignore[union-attr]
+    assert "not enabled for this preset" in failures[0].message  # type: ignore[union-attr]
+    # The attempt is still one started/failed pair, so the event contract stays gap-free.
+    assert [event.payload.name for event in only(events, ToolStarted)] == ["search_files"]  # type: ignore[union-attr]

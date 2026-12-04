@@ -21,6 +21,7 @@ RANK = {
     "llm": 2,
     "memory": 2,  # protocol + projections; `tools/` may consume it, it may not see `session/`
     "tools": 3,
+    "extensions": 3,  # beside tools: it imports tools.base and tools calls it to load plugins
     "context": 4,
     "session": 4,
     "agent": 5,

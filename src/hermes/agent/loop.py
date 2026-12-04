@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -25,12 +25,16 @@ from hermes.agent.approval import ApprovalOutcome, ApprovalPolicy
 from hermes.agent.stop import Budget, StopReason, UsageTotals, should_stop
 from hermes.agent.turn_state import LoopPhase, PhaseMachine
 from hermes.config.models import AgentConfig, LLMProfile, ToolConfig
+from hermes.context.compact import CompactionStrategy, IndexedMessage
 from hermes.context.manager import ContextManager
 from hermes.core import ids
 from hermes.core.clock import Clock
+from hermes.core.cron import CronStore
+from hermes.core.delegation import DelegateFn
 from hermes.core.events import (
     AgentEvent,
     ApprovalRequested,
+    ContextCompacted,
     ContextOverflow,
     EventPayload,
     FinishReason,
@@ -56,10 +60,12 @@ from hermes.core.events import (
     ToolResult as ToolResultPayload,
 )
 from hermes.core.logging import Logger
+from hermes.core.mcp import McpBridge
 from hermes.core.messages import Message, TextBlock, ToolCallBlock, ToolResultBlock
 from hermes.core.recall import SessionRecall
 from hermes.core.receipts import ReceiptStore
 from hermes.core.text import one_line, truncate_bytes
+from hermes.core.tokens import TokenCounter
 from hermes.llm.parse import ParsedCall, StreamAccumulator
 from hermes.llm.retry import RetryPolicy, retry_stream
 from hermes.llm.transport import Transport
@@ -68,6 +74,7 @@ from hermes.memory.store import MemoryStore
 from hermes.session.store import EventLog, SessionMeta, SessionStore
 from hermes.tools.base import ToolContext
 from hermes.tools.catalog import ToolCatalog
+from hermes.tools.code.policy import CodePolicy
 from hermes.tools.presets import ToolPreset
 from hermes.tools.resolver import ToolsetResolver
 from hermes.tools.sandbox import RootedPathPolicy
@@ -107,14 +114,19 @@ class AgentLoop:
         sandbox: RootedPathPolicy,
         retry_policy: RetryPolicy,
         context_window: int,
+        counter: TokenCounter,
+        compaction: CompactionStrategy | None = None,
         surface_name: str = "cli",
         config_hash: str = "",
         approval_handler: ApprovalHandler | None = None,
         clarify_handler: ClarifyHandler | None = None,
         receipts: ReceiptStore | None = None,
+        cron: CronStore | None = None,
         memory: MemoryStore | None = None,
         memory_dir: Path | None = None,
         recall: SessionRecall | None = None,
+        delegate: DelegateFn | None = None,
+        mcp: McpBridge | None = None,
     ) -> None:
         self._transport = transport
         self._profile = profile
@@ -132,14 +144,19 @@ class AgentLoop:
         self._sandbox = sandbox
         self._retry = retry_policy
         self._context_window = context_window
+        self._counter = counter
+        self._compaction = compaction
         self._surface_name = surface_name
         self._config_hash = config_hash
         self._approval_handler = approval_handler
         self._clarify_handler = clarify_handler
         self._receipts = receipts
+        self._cron = cron
         self._memory = memory
         self._memory_dir = memory_dir
         self._recall = recall
+        self._delegate = delegate
+        self._mcp = mcp
         self._states: dict[str, dict[str, object]] = {}
         self._interrupted: dict[str, str] = {}
 
@@ -161,11 +178,12 @@ class AgentLoop:
         """Release per-session tool resources, chiefly background process trees.
 
         `process_manage` keeps its backend in `ToolContext.state`; closing it here is what makes
-        `start` safe to expose to a model. Idempotent, so a CLI `finally` may call it twice.
+        `start` safe to expose to a model. `execute_code` keeps its policy there for the same
+        reason. Idempotent, so a CLI `finally` may call it twice.
         """
         for state in self._states.values():
             for value in tuple(state.values()):
-                if isinstance(value, TerminalBackend):
+                if isinstance(value, (TerminalBackend, CodePolicy)):
                     await value.close()
         self._states.clear()
 
@@ -227,12 +245,28 @@ class AgentLoop:
                 profile=self._profile,
                 context_tokens=self._context_window,
             )
+            schemas = self._resolver.schemas(resolution)
+            enabled = frozenset(resolution.names)
             build = self._context.build(
                 messages=history,
                 iteration=used.iterations,
-                tools=self._resolver.schemas(resolution),
+                tools=schemas,
                 todos=self._todos(state),
             )
+            compact_at = int(self._context_window * self._config.compact_at)
+            compacted_now = False
+            if build.estimate_tokens > compact_at:
+                compact_event = await self._compact(session_id, turn_id, budget=compact_at)
+                if compact_event is not None:
+                    compacted_now = True
+                    yield compact_event
+                    history = await self._sessions.messages(session_id)
+                    build = self._context.build(
+                        messages=history,
+                        iteration=used.iterations,
+                        tools=schemas,
+                        todos=self._todos(state),
+                    )
             if build.estimate_tokens > int(self._context_window * self._config.refuse_at):
                 yield await self._emit(
                     session_id,
@@ -248,7 +282,7 @@ class AgentLoop:
                 )
                 machine.to(LoopPhase.FAILED)
                 return
-            if build.estimate_tokens > int(self._context_window * self._config.compact_at):
+            if build.estimate_tokens > compact_at and not compacted_now:
                 yield await self._emit(
                     session_id,
                     turn_id,
@@ -387,12 +421,51 @@ class AgentLoop:
                 return
 
             machine.to(LoopPhase.TOOL_PENDING)
+            if self._parallel_eligible(turn.calls, enabled):
+                for call in turn.calls:
+                    yield await self._emit(
+                        session_id,
+                        turn_id,
+                        ToolStarted.create(
+                            call_id=call.call_id,
+                            name=call.name,
+                            arguments_preview=one_line(str(dict(call.arguments))),
+                        ),
+                    )
+                machine.to(LoopPhase.TOOL_RUNNING)
+                executions = await asyncio.gather(
+                    *(
+                        self._execute(session_id, turn_id, call, enabled=enabled)
+                        for call in turn.calls
+                    )
+                )
+                for call, execution in zip(turn.calls, executions, strict=True):
+                    used = used.with_output(len(execution.content))
+                    yield await self._emit(session_id, turn_id, execution.payload)
+                    await self._sessions.append_message(
+                        session_id,
+                        Message.tool_result(
+                            ToolResultBlock(
+                                call_id=call.call_id,
+                                name=call.name,
+                                content=execution.content or EMPTY_TOOL_CONTENT,
+                                ok=execution.ok,
+                            )
+                        ),
+                    )
+                history = await self._sessions.messages(session_id)
+                machine.to(LoopPhase.BUILDING)
+                continue
+
             ran_any = False
             for call in turn.calls:
-                allowed, approval_events = await self._approve(session_id, turn_id, call)
-                for approval_event in approval_events:
+                denied = False
+                async for approval_event in self._approve(
+                    session_id, turn_id, call, enabled=enabled
+                ):
                     yield approval_event
-                if not allowed:
+                    denied = denied or isinstance(approval_event.payload, ToolDenied)
+                if denied:
                     continue
                 if not ran_any:
                     machine.to(LoopPhase.TOOL_RUNNING)
@@ -407,7 +480,7 @@ class AgentLoop:
                     ),
                 )
                 yield started
-                execution = await self._execute(session_id, turn_id, call)
+                execution = await self._execute(session_id, turn_id, call, enabled=enabled)
                 used = used.with_output(len(execution.content))
                 yield await self._emit(session_id, turn_id, execution.payload)
                 await self._sessions.append_message(
@@ -425,21 +498,123 @@ class AgentLoop:
             history = await self._sessions.messages(session_id)
             machine.to(LoopPhase.BUILDING)
 
+    # ------------------------------------------------------------------ compaction
+
+    async def _compact(
+        self, session_id: str, turn_id: str, *, budget: int
+    ) -> AgentEvent | None:
+        """Plan, persist, and report one compaction. `None` means nothing removable.
+
+        `context/` is a pure planner (it may not import `session/`), so the persistence order lives
+        here: the removed messages are copied into a child session for replay, the summary is
+        appended to the live session, and only then does the marker move. If the process dies
+        between the summary and the marker, the worst case is a duplicated summary line, never a
+        lost turn (PLAN.md §10.4).
+        """
+        if self._compaction is None:
+            return None
+        rows = await self._sessions.messages_with_positions(session_id)
+        plan = await self._compaction.plan(
+            tuple(IndexedMessage(position=position, message=message) for position, message in rows),
+            budget=budget,
+            counter=self._counter,
+        )
+        if plan is None:
+            return None
+
+        meta = await self._sessions.get(session_id)
+        child_id = ids.new_session_id()
+        await self._sessions.create(
+            SessionMeta(
+                session_id=child_id,
+                model=meta.model if meta is not None else self._profile.model,
+                cwd=meta.cwd if meta is not None else str(self._sandbox.root),
+                created_at=self._clock.now(),
+                parent_session_id=session_id,
+            )
+        )
+        for item in plan.removed:
+            await self._sessions.append_message(child_id, item.message)
+
+        # Append-only store: write the summary, re-append the kept tail, then move the marker past
+        # the originals. The working set is `[summary, *kept]` in that order without mutating a row
+        # (PLAN.md §10.4).
+        await self._sessions.append_message(session_id, Message.system(plan.summary))
+        for item in plan.kept:
+            await self._sessions.append_message(session_id, item.message)
+        marker = plan.kept[-1].position if plan.kept else plan.last_removed_position
+        await self._sessions.set_compacted_upto(session_id, marker)
+        self._logger.info(
+            "context.compacted",
+            strategy=self._compaction.name,
+            session_id=session_id,
+            child_session_id=child_id,
+            removed=len(plan.removed),
+            tokens_before=plan.tokens_before,
+            tokens_after=plan.tokens_after,
+        )
+        return await self._emit(
+            session_id,
+            turn_id,
+            ContextCompacted(
+                strategy=self._compaction.name,
+                messages_before=len(plan.removed) + len(plan.kept),
+                messages_after=len(plan.kept) + 1,
+                tokens_before=plan.tokens_before,
+                tokens_after=plan.tokens_after,
+                child_session_id=child_id,
+            ),
+        )
+
     # ------------------------------------------------------------------ approval
 
+    def _parallel_eligible(
+        self, calls: Sequence[ParsedCall], enabled: frozenset[str]
+    ) -> bool:
+        """Parallel only when every call is side-effect-free *and* pre-approved (PLAN.md §5.5).
+
+        `concurrency_safe` is declared by the tool; approval is resolved here without emitting, so
+        an `ask` tool never races a sibling and a `deny` never gets a `ToolStarted`.
+        """
+        if len(calls) < 2 or not self._profile.parallel_tool_calls:
+            return False
+        for call in calls:
+            if call.name not in enabled:
+                return False
+            entry = self._catalog.get(call.name)
+            if entry is None or not entry.spec.concurrency_safe:
+                return False
+            subject = _approval_subject(entry.spec.subject, call.arguments)
+            decision = self._approval.resolve(
+                name=call.name, kind=entry.spec.approval, subject=subject
+            )
+            if decision != "allow":
+                return False
+        return True
+
     async def _approve(
-        self, session_id: str, turn_id: str, call: ParsedCall
-    ) -> tuple[bool, tuple[AgentEvent, ...]]:
-        """Decide and record; the events are returned so the caller can yield them."""
+        self, session_id: str, turn_id: str, call: ParsedCall, *, enabled: frozenset[str]
+    ) -> AsyncIterator[AgentEvent]:
+        """Decide, ask, and record. Yields the events the caller must render.
+
+        The `ApprovalRequested` event is yielded *before* the handler is awaited. A push surface
+        (HTTP/WS, a gateway) learns that a question is pending only from that event; awaiting first
+        would deadlock the very surface that has to answer (M6).
+
+        A tool outside the resolved set is not a policy question: it never reaches the approval
+        handler. `_execute` reports it as a failure, which is the honest outcome for a call the
+        model was never offered (M5: this is what keeps a delegate read-only).
+        """
+        if call.name not in enabled:
+            return
         entry = self._catalog.get(call.name)
         kind = entry.spec.approval if entry is not None else ApprovalKind.NEVER
         subject = _approval_subject(
             entry.spec.subject if entry is not None else None, call.arguments
         )
         decision = self._approval.resolve(name=call.name, kind=kind, subject=subject)
-        events: tuple[AgentEvent, ...] = ()
         if decision == "allow":
-            return True, ()
+            return
         if decision == "ask":
             payload = ApprovalRequested(
                 call_id=call.call_id,
@@ -448,7 +623,7 @@ class AgentLoop:
                 preview=one_line(subject if subject is not None else str(dict(call.arguments))),
                 options=("approve", "approve_always", "deny"),
             )
-            requested = await self._emit(session_id, turn_id, payload)
+            yield await self._emit(session_id, turn_id, payload)
             outcome = (
                 ApprovalOutcome.DENIED
                 if self._approval_handler is None
@@ -457,14 +632,12 @@ class AgentLoop:
             if outcome is ApprovalOutcome.APPROVED_ALWAYS:
                 self._approval = self._approval.allow_always(name=call.name)
             if outcome.allowed:
-                return True, (requested,)
+                return
             reason = outcome.value
-            events = (requested,)
         else:
             reason = "policy"
-            events = ()
 
-        denied = await self._emit(
+        yield await self._emit(
             session_id, turn_id, ToolDenied(call_id=call.call_id, name=call.name, reason=reason)
         )
         await self._sessions.append_message(
@@ -478,17 +651,25 @@ class AgentLoop:
                 )
             ),
         )
-        return False, (*events, denied)
 
     # ------------------------------------------------------------------ execution
 
     async def _execute(
-        self, session_id: str, turn_id: str, call: ParsedCall
+        self, session_id: str, turn_id: str, call: ParsedCall, *, enabled: frozenset[str]
     ) -> ToolExecution:
         if call.parse_error is not None:
             return self._failed(call, ToolErrorCode.INVALID_ARGUMENTS, call.parse_error)
 
         entry = self._catalog.get(call.name)
+        if entry is not None and call.name not in enabled:
+            # Present in the catalogue but filtered out for this preset/window. Saying so is better
+            # than executing a tool the model was not offered.
+            return self._failed(
+                call,
+                ToolErrorCode.UNAVAILABLE,
+                f"{call.name} is not enabled for this preset",
+                hint="only tools in the request's tool list may be called",
+            )
         if entry is None:
             suggestions = difflib.get_close_matches(call.name, sorted(self._catalog.names()), n=5)
             hint = f"did you mean: {', '.join(suggestions)}" if suggestions else None
@@ -525,9 +706,12 @@ class AgentLoop:
             state=self._states.setdefault(session_id, {}),
             clarify=self._clarify_handler,
             receipts=self._receipts,
+            cron=self._cron,
             memory=self._memory,
             memory_dir=self._memory_dir,
             recall=self._recall,
+            delegate=self._delegate,
+            mcp=self._mcp,
         )
         started = self._clock.monotonic()
         try:

@@ -1,0 +1,28 @@
+{
+  "function": {
+    "description": "Runs `server/tool` with an arguments object. An MCP server is untrusted code, so this is a destructive action that may need approval. The result is the server's text content, or its error message; this tool never raises.",
+    "name": "tool_call",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "description": "Arguments object for the remote tool.",
+          "type": "object"
+        },
+        "name": {
+          "description": "Qualified name, server/tool.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

@@ -37,13 +37,16 @@ from hermes.tools.terminal.base import (
     TerminalResult,
     UnknownTerminalSession,
 )
-from hermes.tools.terminal.local import LocalTerminalBackend, resolve_shell
+from hermes.tools.terminal.factory import build_backend
 
 if TYPE_CHECKING:
     from hermes.tools.catalog import PrerequisiteProbe
 
 BACKEND_STATE_KEY = "process_manage.backend"
 """Where the per-session backend lives in `ToolContext.state`; tests may pre-seed it."""
+
+_BACKEND_PROBLEM_KEY = "process_manage.backend_problem"
+"""Why the factory could not build a backend, so every later action repeats the real reason."""
 
 RECEIPT_STATE_PREFIX = "process_manage.receipt."
 """`ToolContext.state` key prefix mapping a backend session to its pending receipt id."""
@@ -102,6 +105,8 @@ class ProcessManage(Tool):
     )
 
     def availability(self, probe: PrerequisiteProbe) -> Availability:
+        # Default-backend probe only: the catalog is built before config reaches a tool. A
+        # configured ssh/docker client that is missing surfaces from the factory at run time.
         required = "powershell" if probe.platform() == "windows" else "bash"
         if probe.has_binary(required):
             return Availability(ok=True)
@@ -265,32 +270,36 @@ async def _record_finished(
 
 
 def _backend(ctx: ToolContext) -> TerminalBackend | None:
-    """Return the session's backend, creating it lazily on first use (Rule 9)."""
+    """Return the session's backend, creating it lazily on first use (Rule 9).
+
+    The factory is the same one `terminal` uses, so a configured SSH or Docker host cannot apply to
+    one tool and not the other. `None` means the configured client binary is missing; the caller
+    turns that into an `unavailable` failure with the reason.
+    """
     existing = ctx.state.get(BACKEND_STATE_KEY)
     if isinstance(existing, TerminalBackend):
         return existing
 
-    shell = resolve_shell(ctx.config.shell)
-    if shell is None:
+    built = build_backend(ctx.config, sandbox=ctx.sandbox, clock=ctx.clock, logger=ctx.logger)
+    if isinstance(built, Err):
+        ctx.state[_BACKEND_PROBLEM_KEY] = built.error
         return None
-    backend = LocalTerminalBackend(
-        shell=shell,
-        sandbox=ctx.sandbox,
-        clock=ctx.clock,
-        logger=ctx.logger,
-    )
-    ctx.state[BACKEND_STATE_KEY] = backend
-    return backend
+    ctx.state[BACKEND_STATE_KEY] = built.value
+    return built.value
 
 
 def _unavailable(ctx: ToolContext) -> ToolOutput:
-    return ToolOutput.failed(
-        ToolFailure(
+    problem = ctx.state.get(_BACKEND_PROBLEM_KEY)
+    failure = (
+        problem
+        if isinstance(problem, ToolFailure)
+        else ToolFailure(
             ToolErrorCode.UNAVAILABLE,
             f"shell not found: {ctx.config.shell}",
             hint="run `hermes doctor` to see which shells are installed",
         )
     )
+    return ToolOutput.failed(failure)
 
 
 def _result_output(session_id: str, rendered: str, truncated: bool) -> ToolOutput:

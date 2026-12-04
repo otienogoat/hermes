@@ -10,6 +10,8 @@ always legible where `✓` and `→` are not (AGENTS.md §3).
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
@@ -35,7 +37,14 @@ from hermes.core.events import (
     ToolStarted,
     Usage,
 )
-from hermes.surfaces.base import Surface
+from hermes.surfaces.base import (
+    ClarifyAnswer,
+    ClarifyRequest,
+    Inbound,
+    Surface,
+    SurfaceCapabilities,
+)
+from hermes.surfaces.cli.console import make_console
 
 MAX_ARGUMENT_PREVIEW = 120
 
@@ -112,7 +121,10 @@ def event_line(event: AgentEvent, *, show_reasoning: bool = False) -> str | None
 
 
 class CliSurface(Surface):
-    """Renders to a terminal. `interactive=False` turns every question into a denial."""
+    """Renders to a terminal.
+
+    Non-interactive mode declares clarify/approval unavailable, as §9.1 S3 requires.
+    """
 
     name = "cli"
 
@@ -124,10 +136,18 @@ class CliSurface(Surface):
         interactive: bool = True,
         output_json: bool = False,
     ) -> None:
-        self._console = console or Console()
+        self._console = console or make_console()
         self._show_reasoning = show_reasoning
-        self._interactive = interactive
         self._output_json = output_json
+        self._capabilities = SurfaceCapabilities(
+            interactive=interactive,
+            clarify=interactive,
+            approval=interactive,
+            # `--json` is a machine surface: the streaming and markdown flags describe what the
+            # human renderer can do, and JSONL neither streams nor renders markdown.
+            streaming=not output_json,
+            rich_markdown=not output_json,
+        )
         self._mid_line = False
 
     @property
@@ -135,8 +155,15 @@ class CliSurface(Surface):
         return self._console
 
     @property
-    def interactive(self) -> bool:
-        return self._interactive
+    def capabilities(self) -> SurfaceCapabilities:
+        return self._capabilities
+
+    async def start(self, session_id: str) -> None:
+        """Nothing to attach: the REPL owns the input loop and the console is already open."""
+        del session_id
+
+    async def close(self) -> None:
+        """Nothing to release: the console is the process's, not the surface's."""
 
     def render(self, event: AgentEvent) -> None:
         if self._output_json:
@@ -156,8 +183,22 @@ class CliSurface(Surface):
         self._finish_line()
         self._console.print(Text.from_markup(line))
 
-    async def approve(self, request: ApprovalRequested) -> ApprovalOutcome:
-        if not self._interactive:
+    def events(self) -> AsyncIterator[Inbound]:
+        """The CLI's inbound loop is the command's REPL, not this method (M6 decision 1).
+
+        An empty async iterator keeps the contract honest: nothing drives a terminal surface
+        through `events()`, and pretending otherwise would add a queue no one reads.
+        """
+        empty: tuple[Inbound, ...] = ()
+
+        async def _nothing() -> AsyncIterator[Inbound]:
+            for item in empty:
+                yield item
+
+        return _nothing()
+
+    async def request_approval(self, request: ApprovalRequested) -> ApprovalOutcome:
+        if not self._capabilities.approval:
             return ApprovalOutcome.DENIED
         self._finish_line()
         self._console.print(f"[bold]approve[/] {escape(request.name)}? {escape(request.reason)}")
@@ -170,21 +211,22 @@ class CliSurface(Surface):
             return ApprovalOutcome.APPROVED_ALWAYS
         return ApprovalOutcome.DENIED
 
-    async def ask(self, question: str, options: tuple[str, ...]) -> str | None:
-        if not self._interactive:
-            return None
+    async def request_clarify(self, request: ClarifyRequest) -> ClarifyAnswer:
+        if not self._capabilities.clarify:
+            return ClarifyAnswer(answered=False, source="cli")
         self._finish_line()
-        self._console.print(f"[bold]?[/] {escape(question)}")
-        for index, option in enumerate(options, start=1):
+        self._console.print(f"[bold]?[/] {escape(request.question)}")
+        for index, option in enumerate(request.options, start=1):
             self._console.print(f"  {index}. {escape(option)}")
         raw = self._console.input("[bold]>[/] ").strip()
         if not raw:
-            return None
+            return ClarifyAnswer(answered=False, source="cli")
         if raw.isdigit():
             position = int(raw)
-            if 1 <= position <= len(options):
-                return options[position - 1]
-        return raw
+            if 1 <= position <= len(request.options):
+                chosen = request.options[position - 1]
+                return ClarifyAnswer(answered=True, text=chosen, source="cli")
+        return ClarifyAnswer(answered=True, text=raw, source="cli")
 
     def _finish_line(self) -> None:
         if self._mid_line:

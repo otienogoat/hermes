@@ -13,7 +13,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import BaseModel
 
@@ -30,6 +30,9 @@ from hermes.tools.spec import (
     ToolSpec,
 )
 
+if TYPE_CHECKING:
+    from hermes.extensions.loader import LoadedPlugin
+
 CatalogSource = Literal["builtin", "plugin", "dynamic"]
 
 
@@ -39,6 +42,7 @@ class CatalogEntry:
     spec: ToolSpec
     availability: Availability
     source: CatalogSource = "builtin"
+    origin: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,16 +149,24 @@ class ToolCatalog:
             )
 
         if plugin_allowlist and not no_plugins:
-            problems.append(
-                CatalogProblem(
-                    code="plugins_deferred",
-                    message=(
-                        "plugin loading is implemented in M6; "
-                        f"ignoring allowlist entries {sorted(plugin_allowlist)}"
-                    ),
-                )
+            # Local import: `extensions.loader` imports `tools.base`, so keep the dependency at
+            # call time to avoid a module-cycle with this adapter (M6 decision 9).
+            from hermes.extensions.loader import discover_plugins
+
+            loaded_plugins, plugin_problems = discover_plugins(
+                allow=plugin_allowlist,
+                dirs=plugin_dirs,
+                no_plugins=no_plugins,
+                probe=probe,
             )
-        del plugin_dirs  # scanned in M6; declaring the parameter now keeps the signature stable
+            for problem in plugin_problems:
+                problems.append(
+                    CatalogProblem(
+                        code=problem.code, message=problem.message, tool=problem.plugin
+                    )
+                )
+            for plugin in loaded_plugins:
+                problems.extend(_register_plugin(plugin, entries, probe))
 
         hard = tuple(problem for problem in problems if problem.code == "invalid_tool")
         if hard:
@@ -204,6 +216,44 @@ class ToolCatalog:
 
     def problems(self) -> tuple[CatalogProblem, ...]:
         return self._problems
+
+
+def _register_plugin(
+    plugin: LoadedPlugin,
+    entries: dict[str, CatalogEntry],
+    probe: PrerequisiteProbe,
+) -> list[CatalogProblem]:
+    """Add one loaded plugin's tools. Bad specs are reported, never fatal, and never shadow."""
+    problems: list[CatalogProblem] = []
+    for tool_cls in plugin.tool_classes:
+        spec = tool_cls.spec
+        if spec.name in entries:
+            problems.append(
+                CatalogProblem(
+                    code="plugin_tool_collision",
+                    message=f"plugin {plugin.manifest.name!r} shadows an existing tool",
+                    tool=spec.name,
+                )
+            )
+            continue
+        validation = _validate(spec, tool_cls)
+        if validation:
+            problems.extend(
+                CatalogProblem(
+                    code="invalid_plugin_tool", message=item.message, tool=item.tool
+                )
+                for item in validation
+            )
+            continue
+        tool = tool_cls()
+        entries[spec.name] = CatalogEntry(
+            tool=tool,
+            spec=spec,
+            availability=tool.availability(probe),
+            source="plugin",
+            origin=str(plugin.manifest_path),
+        )
+    return problems
 
 
 def _validate(spec: ToolSpec, tool_cls: type[Tool]) -> list[CatalogProblem]:

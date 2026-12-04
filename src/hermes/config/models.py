@@ -14,8 +14,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 TransportName = Literal["openrouter", "openai", "local", "fake"]
-TokenizerName = Literal["heuristic", "cl100k_base", "o200k_base", "cohere"]
-PresetName = Literal["minimal", "minimal_plus", "coding", "coding_plus", "full"]
+TokenizerName = Literal["heuristic", "cl100k_base", "o200k_base", "cohere", "hf"]
+PresetName = Literal[
+    "readonly", "minimal", "minimal_plus", "coding", "coding_plus", "full"
+]
 
 
 class Pricing(BaseModel):
@@ -42,8 +44,15 @@ class LLMProfile(BaseModel):
     prompt_cache: Literal["none", "prefix", "auto"] = "none"
     json_mode: Literal["none", "object"] = "none"
     tokenizer: TokenizerName = "heuristic"
+    hf_model: str | None = None
     tier: Literal["hosted", "local"] = "hosted"
     pricing: Pricing | None = None
+
+    @model_validator(mode="after")
+    def _hf_model_required(self) -> LLMProfile:
+        if self.tokenizer == "hf" and not self.hf_model:
+            raise ValueError("tokenizer 'hf' requires hf_model (a local tokenizer id)")
+        return self
 
 
 class RetryConfig(BaseModel):
@@ -97,12 +106,98 @@ class AgentConfig(BaseModel):
         return self
 
 
+class WebConfig(BaseModel):
+    """Network tools: one timeout, one byte cap, one search provider (PLAN.md §6.1 rows 12-13).
+
+    `search_provider: none` is a real choice, not a placeholder: an air-gapped or offline install
+    turns the tool off at the config layer and `hermes tools` reports why it is unavailable.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    fetch_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
+    max_fetch_bytes: int = Field(default=2 * 1024 * 1024, ge=1024, le=16 * 1024 * 1024)
+    user_agent: str = Field(default="hermes/0.1", min_length=1, max_length=200)
+    search_provider: Literal["none", "duckduckgo"] = "duckduckgo"
+    search_endpoint: str = Field(
+        default="https://html.duckduckgo.com/html/", min_length=8, max_length=500
+    )
+
+
+class SkillConfig(BaseModel):
+    """Where markdown skills live, and the per-load cap (PLAN.md §6.1 row 15).
+
+    `dir` is relative to the project root so a repository can carry its own skills; the sandbox
+    checks every read, so pointing it outside the root is refused rather than silently widened.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dir: Path = Path("skills")
+    max_skill_bytes: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
+
+
+class TerminalConfig(BaseModel):
+    """Which host a command runs on (PLAN.md §6.1 rows 6-7, M5).
+
+    A backend is selected, never inferred: `ssh` without a target and `docker` without an image are
+    configuration errors at load time, not a runtime surprise halfway through a session.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    backend: Literal["local", "ssh", "docker"] = "local"
+    ssh_target: str | None = Field(default=None, min_length=1, max_length=300)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    ssh_options: tuple[str, ...] = ()
+    docker_image: str | None = Field(default=None, min_length=1, max_length=300)
+
+    @model_validator(mode="after")
+    def _backend_complete(self) -> TerminalConfig:
+        if self.backend == "ssh" and self.ssh_target is None:
+            raise ValueError("terminal.backend 'ssh' requires ssh_target (user@host)")
+        if self.backend == "docker" and self.docker_image is None:
+            raise ValueError("terminal.backend 'docker' requires docker_image")
+        for field_name in ("ssh_target", "docker_image"):
+            value = getattr(self, field_name)
+            if value is not None and value.startswith("-"):
+                # Both values become argv entries right before the remote command; a leading dash
+                # would be parsed as an option by ssh/docker instead of as a host or image.
+                raise ValueError(f"terminal.{field_name} must not start with '-'")
+        return self
+
+
+class CodeConfig(BaseModel):
+    """How `execute_code` runs model-authored programs (PLAN.md §6.3 row 18, Q6).
+
+    `docker` is the default because it is the only shipped policy that is a real boundary.
+    `subprocess` is an explicit opt-in: an audit hook blocks paths, sockets, and process spawns, but
+    native code can bypass it. The image is a tag, never an arbitrary argv flag.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    backend: Literal["docker", "subprocess"] = "docker"
+    docker_image: str = Field(default="python:3.12-slim", min_length=1, max_length=300)
+    tmp_size_mb: int = Field(default=64, ge=1, le=1024)
+
+    @model_validator(mode="after")
+    def _image_is_not_an_option(self) -> CodeConfig:
+        if self.docker_image.startswith("-"):
+            raise ValueError("tools.code.docker_image must not start with '-'")
+        return self
+
+
 class ToolConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_output_bytes: int = Field(default=64 * 1024, ge=256)
     search_backend: Literal["auto", "rg", "python"] = "auto"
     shell: Literal["auto", "powershell", "pwsh", "bash"] = "auto"
+    web: WebConfig = Field(default_factory=WebConfig)
+    skills: SkillConfig = Field(default_factory=SkillConfig)
+    terminal: TerminalConfig = Field(default_factory=TerminalConfig)
+    code: CodeConfig = Field(default_factory=CodeConfig)
 
 
 class PluginPolicy(BaseModel):
@@ -112,6 +207,23 @@ class PluginPolicy(BaseModel):
     dirs: tuple[Path, ...] = (Path("~/.hermes/plugins"),)
     no_plugins: bool = False
     allow_entry_points: bool = False
+
+
+class McpServerConfig(BaseModel):
+    """One stdio JSON-RPC server. An MCP server is untrusted code (M6 decision 11)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{1,40}$")
+    command: str = Field(min_length=1, max_length=300)
+    args: tuple[str, ...] = ()
+    timeout_s: float = Field(default=30.0, gt=0, le=600)
+
+
+class McpConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    servers: tuple[McpServerConfig, ...] = ()
 
 
 class SurfaceConfig(BaseModel):
@@ -150,6 +262,7 @@ class Config(BaseModel):
     agent: AgentConfig = Field(default_factory=AgentConfig)
     tools: ToolConfig = Field(default_factory=ToolConfig)
     plugins: PluginPolicy = Field(default_factory=PluginPolicy)
+    mcp: McpConfig = Field(default_factory=McpConfig)
     surface: SurfaceConfig = Field(default_factory=SurfaceConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)

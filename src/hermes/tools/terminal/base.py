@@ -13,15 +13,25 @@ Two modelling decisions:
 
 from __future__ import annotations
 
+import asyncio
+import os
+import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Self
 
+from hermes.core.text import strip_ansi, truncate_bytes
+
 DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
 OUTPUT_TRUNCATED_MARKER = "\n[output truncated]"
+
+IS_WINDOWS = os.name == "nt"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+TASKKILL_ALREADY_GONE = 128
+KILL_GRACE_S = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +126,67 @@ class TerminalBackend(ABC):
 
 def decode_output(raw: bytes) -> str:
     """Child output is decoded as UTF-8, never with the console code page (AGENTS.md §3)."""
-    from hermes.core.text import strip_ansi
-
     return strip_ansi(raw.decode("utf-8", errors="replace"))
+
+
+def bounded_result(
+    stdout: bytes,
+    stderr: bytes,
+    *,
+    exit_code: int,
+    timed_out: bool,
+    duration_ms: int,
+    max_output_bytes: int,
+    session_id: str | None = None,
+) -> TerminalResult:
+    """Decode, strip ANSI, and truncate both streams into one `TerminalResult`.
+
+    Shared by every backend so a remote command and a local one report truncation and byte counts
+    the same way; the tool layer renders whichever backend ran without a second code path.
+    """
+    out_text = decode_output(stdout)
+    err_text = decode_output(stderr)
+    total = len(out_text.encode("utf-8")) + len(err_text.encode("utf-8"))
+    out_bounded, out_cut = truncate_bytes(out_text, max_output_bytes)
+    err_bounded, err_cut = truncate_bytes(err_text, max_output_bytes)
+    return TerminalResult(
+        stdout=out_bounded,
+        stderr=err_bounded,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        truncated=out_cut or err_cut,
+        output_bytes=total,
+        duration_ms=duration_ms,
+        session_id=session_id,
+    )
+
+
+async def kill_process_tree(process: asyncio.subprocess.Process) -> None:
+    """Kill a local process and its children; exit 128 means it is already gone.
+
+    Every backend owns a *local* process even when the command runs remotely: `ssh` and `docker`
+    are clients, so the same tree-kill applies. A grandchild that outlives its parent is what makes
+    `process.kill()` insufficient on Windows (AGENTS.md §3).
+    """
+    if process.returncode is not None:
+        return
+    if not IS_WINDOWS:
+        process.kill()
+        return
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/PID",
+            str(process.pid),
+            "/T",
+            "/F",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except FileNotFoundError:
+        process.kill()
+        return
+    code = await killer.wait()
+    if code not in (0, TASKKILL_ALREADY_GONE):
+        process.kill()

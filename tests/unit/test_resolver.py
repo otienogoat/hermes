@@ -83,13 +83,20 @@ def test_shipped_catalog_still_resolves_baseline() -> None:
 
 
 def test_tools_not_in_the_catalog_are_absent_but_not_fatal() -> None:
-    resolution = ToolsetResolver(discover(), HeuristicCounter()).resolve(
+    shipped = discover()
+    absent = "cronjob_manage"  # declared in FULL, deliberately left out of this fabricated catalog
+    catalog = synthetic_catalog(
+        frozenset(BASELINE | PRESETS[ToolPreset.FULL]) - {absent}
+    )
+    resolution = ToolsetResolver(catalog, HeuristicCounter()).resolve(
         preset=ToolPreset.FULL,
         profile=default_config().profile("fake"),
         context_tokens=100_000,
     )
-    assert "web_fetch" not in resolution.names  # M4, not shipped yet
+    assert absent not in resolution.names
     assert "read_file" in resolution.names
+    assert resolution.missing == ()  # only a missing *baseline* tool is an error
+    assert {"tool_search", "tool_describe", "tool_call"} <= shipped.names()  # M6
 
 
 def test_missing_is_reserved_for_baseline_tools() -> None:
@@ -169,6 +176,7 @@ def test_baseline_only_over_budget_is_flagged_not_dropped() -> None:
 
 def test_rank_ordinality() -> None:
     assert rank("read_file") == 0
+    assert rank("skill") == 3  # coding_plus: offered, but dropped first at a small window
     assert rank("web_search") == 3
     assert rank("not_a_tool") == 5
 
@@ -229,3 +237,25 @@ def test_required_tools_are_added() -> None:
     )
     assert "memory" in resolution.names
     assert "read_file" in resolution.names
+
+
+def test_web_search_is_removed_for_a_local_profile() -> None:
+    resolution = ToolsetResolver(discover(), HeuristicCounter()).resolve(
+        preset=ToolPreset.FULL,
+        profile=default_config().profile("fake"),
+        context_tokens=262_144,
+    )
+
+    assert "web_search" not in resolution.names
+    assert "web_fetch" in resolution.names
+
+
+def test_web_search_is_available_to_a_hosted_profile() -> None:
+    hosted = default_config().profile("fake").model_copy(update={"tier": "hosted"})
+    resolution = ToolsetResolver(discover(), HeuristicCounter()).resolve(
+        preset=ToolPreset.FULL,
+        profile=hosted,
+        context_tokens=262_144,
+    )
+
+    assert "web_search" in resolution.names

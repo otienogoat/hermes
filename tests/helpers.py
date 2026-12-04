@@ -15,11 +15,14 @@ from hermes.agent.loop import AgentLoop, ApprovalHandler, ClarifyHandler
 from hermes.agent.stop import Budget
 from hermes.config.defaults import DEFAULT_CONFIG_YAML, default_config
 from hermes.config.models import Config, LLMProfile, SessionConfig, ToolConfig
+from hermes.context.compact import CompactionStrategy
 from hermes.context.manager import ContextManager
 from hermes.context.prompt import SystemPromptBuilder
 from hermes.core.clock import FakeClock
+from hermes.core.cron import CronStore
 from hermes.core.events import AgentEvent
 from hermes.core.logging import NullLogger
+from hermes.core.mcp import McpBridge
 from hermes.core.recall import SessionRecall
 from hermes.core.receipts import ReceiptStore
 from hermes.core.result import Err, Ok, Result
@@ -64,6 +67,16 @@ def config_yaml(tmp_path: Path) -> str:
     )
 
 
+def wide_profile(window: int = 65_536) -> LLMProfile:
+    """A fake profile whose window fits the `coding` preset.
+
+    The shipped fake profile is 8k, which the resolver deliberately caps at six tools; a test that
+    scripts `terminal` or `apply_patch` must ask for a window where those tools are in the schema,
+    or it is exercising calls the model could never have made (M5 gate in `AgentLoop._execute`).
+    """
+    return default_config().profile("fake").model_copy(update={"context_window": window})
+
+
 def discover(probe: FakeProbe | None = None) -> ToolCatalog:
     # The fake probe claims the two baseline shells so `terminal` is available in every harness;
     # tests that care about availability pass their own probe.
@@ -80,6 +93,7 @@ def tool_context(
     config: ToolConfig | None = None,
     session_id: str = "ses_test",
     receipts: ReceiptStore | None = None,
+    cron: CronStore | None = None,
     memory: MemoryStore | None = None,
     memory_dir: Path | None = None,
     recall: SessionRecall | None = None,
@@ -95,6 +109,7 @@ def tool_context(
         clock=FakeClock(),
         config=config or ToolConfig(),
         receipts=receipts,
+        cron=cron,
         memory=memory,
         memory_dir=memory_dir,
         recall=recall,
@@ -141,6 +156,9 @@ def build_harness(
     memory: MemoryStore | None = None,
     memory_dir: Path | None = None,
     recall: SessionRecall | None = None,
+    compaction: CompactionStrategy | None = None,
+    mcp: McpBridge | None = None,
+    cron: CronStore | None = None,
 ) -> Harness:
     cfg = config or default_config()
     chosen = profile or cfg.profile("fake")
@@ -175,12 +193,16 @@ def build_harness(
         sandbox=RootedPathPolicy(root),
         retry_policy=RetryPolicy(max_attempts=2, base_delay_s=0.0, jitter=0.0),
         context_window=chosen.context_window,
+        counter=counter,
+        compaction=compaction,
         config_hash="test",
         approval_handler=approval_handler,
         clarify_handler=clarify_handler,
         memory=memory,
         memory_dir=memory_dir,
         recall=recall,
+        mcp=mcp,
+        cron=cron,
     )
     return Harness(
         loop=loop,

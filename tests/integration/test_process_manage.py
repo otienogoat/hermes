@@ -18,7 +18,7 @@ from hermes.config.models import ToolConfig
 from hermes.llm.fake import ScriptedCall, TurnScript
 from hermes.tools.builtin.process_manage import BACKEND_STATE_KEY, ProcessManage, ProcessManageArgs
 from hermes.tools.terminal.base import TerminalBackend
-from tests.helpers import build_harness, tool_context
+from tests.helpers import build_harness, tool_context, wide_profile
 
 pytestmark = [
     pytest.mark.windows,
@@ -83,7 +83,10 @@ async def test_loop_close_kills_a_background_tree(tmp_path: Path) -> None:
         TurnScript(text="done"),
     ]
     harness = build_harness(
-        tmp_path, script, approval=ApprovalPolicy(default="allow")
+        tmp_path,
+        script,
+        approval=ApprovalPolicy(default="allow"),
+        profile=wide_profile(),
     )
     await harness.send("start it")
 

@@ -11,6 +11,7 @@ from enum import StrEnum
 
 
 class ToolPreset(StrEnum):
+    READONLY = "readonly"
     MINIMAL = "minimal"
     MINIMAL_PLUS = "minimal_plus"
     CODING = "coding"
@@ -19,6 +20,11 @@ class ToolPreset(StrEnum):
 
 
 PRESETS: Mapping[ToolPreset, frozenset[str]] = {
+    # The delegate's preset: look, search, and recall; nothing that changes the project.
+    # (PLAN.md §6.1 row 14.)
+    ToolPreset.READONLY: frozenset(
+        {"read_file", "list_dir", "search_files", "session_search", "skill", "todo_list", "clarify"}
+    ),
     ToolPreset.MINIMAL: frozenset(
         {"read_file", "list_dir", "apply_patch", "terminal", "todo_list", "clarify"}
     ),
@@ -90,7 +96,9 @@ PRESETS: Mapping[ToolPreset, frozenset[str]] = {
             "delegate",
             "skill",
             "cronjob_manage",
-            "mcp_bridge",
+            "tool_search",
+            "tool_describe",
+            "tool_call",
         }
     ),
 }
@@ -102,6 +110,12 @@ LADDER: tuple[ToolPreset, ...] = (
     ToolPreset.CODING_PLUS,
     ToolPreset.FULL,
 )
+"""Drop order, least essential last.
+
+`READONLY` is deliberately absent: it exists for a delegate's *starting set*, not for the parent's
+budget ladder. Ranking its members first would drop `apply_patch` before `skill` at an 8k window,
+which leaves a coding agent unable to edit anything — the opposite of what the cap is for.
+"""
 
 
 def rank(name: str) -> int:

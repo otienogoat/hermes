@@ -241,6 +241,7 @@ hermes/
 │   │   ├── clock.py               # Clock protocol + SystemClock + FakeClock
 │   │   ├── receipts.py            # ProcessReceipt + ReceiptStore (so tools/ need not see session/)
 │   │   ├── recall.py              # M3: RecallHit + SessionRecall (same reason as receipts.py)
+│   │   ├── delegation.py          # M5: DelegationRequest/Outcome + DelegateFn (tools/ -> agent/)
 │   │   └── logging.py             # configure_logging(), get_logger()
 │   │
 │   ├── config/
@@ -281,12 +282,22 @@ hermes/
 │   │   │   ├── terminal.py        # M2 wrapper over terminal backends
 │   │   │   ├── process_manage.py  # M2
 │   │   │   ├── memory.py          # M3 (read/write/list; write is approval-gated)
-│   │   │   └── session_search.py  # M3 (FTS5 over messages and events)
+│   │   │   ├── session_search.py  # M3 (FTS5 over messages and events)
+│   │   │   ├── web_fetch.py       # M4 (fetch-only, no JS)
+│   │   │   ├── web_search.py      # M4 (provider from config; tier-gated)
+│   │   │   ├── delegate.py        # M5 (bounded read-only sub-agent via ToolContext.delegate)
+│   │   │   └── skill.py           # M5 (list/load skills/<name>/SKILL.md)
+│   │   ├── skills.py              # M5: SKILL.md discovery + frontmatter parser
+│   │   ├── web/
+│   │   │   ├── fetch.py           # urllib in a worker thread; HTML -> text
+│   │   │   └── search.py          # SearchProvider + DuckDuckGo HTML parser
 │   │   └── terminal/
-│   │       ├── base.py            # TerminalBackend ABC + TerminalResult
+│   │       ├── base.py            # TerminalBackend ABC + TerminalResult + shared helpers
 │   │       ├── local.py           # LocalTerminalBackend (PowerShell 5.1 baseline)
-│   │       ├── ssh.py             # M5
-│   │       └── docker.py          # M5, capability-gated
+│   │       ├── remote.py          # M5: one lifecycle for ssh/docker clients
+│   │       ├── ssh.py             # M5: BatchMode=yes, cd <cwd> && <command>
+│   │       ├── docker.py          # M5: --rm --network none, host cwd at /workspace
+│   │       └── factory.py         # M5: tools.terminal -> one backend for both tools
 │   │
 │   ├── context/
 │   │   ├── manager.py             # ContextManager.build(messages, tools) -> ContextBuild
@@ -958,6 +969,11 @@ class HFTokenizerCounter(TokenCounter):
     """transformers AutoTokenizer, local files only. Optional, M4+."""
 ```
 
+`HFTokenizerCounter` is selected by `tokenizer: hf` plus `hf_model: <id>` on the profile, and loads
+with `local_files_only=True`: a token count must never trigger a download mid-session. `transformers`
+is an optional extra (`pip install 'hermes[hf]'`); a missing package raises at composition time with
+that install line, never falls back silently to a different count.
+
 The concrete classes live in `llm/` because they depend on tokenizer families, and `tiktoken` is an
 optional transport-side dependency. `build_counter(profile.tokenizer)` is called by `main.py` and the
 instance is injected into `ContextManager`, `ToolsetResolver`, and `AgentLoop` — `context/` never
@@ -1037,7 +1053,8 @@ class LLMProfile(BaseModel):
     parallel_tool_calls: bool = False
     prompt_cache: Literal["none", "prefix", "auto"] = "none"
     json_mode: Literal["none", "object"] = "none"
-    tokenizer: Literal["heuristic", "cl100k_base", "o200k_base", "cohere"] = "heuristic"
+    tokenizer: Literal["heuristic", "cl100k_base", "o200k_base", "cohere", "hf"] = "heuristic"
+    hf_model: str | None = None          # required when tokenizer == "hf"; local files only
     tier: Literal["hosted", "local"] = "hosted"
     pricing: Pricing | None = None      # per-million USD, for cost in Usage
 
@@ -1054,6 +1071,39 @@ class MemoryConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     dir: Path = Path("~/.hermes/memory")
     project: bool = True
+
+class WebConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    fetch_timeout_s: float = Field(default=20.0, gt=0.0, le=120.0)
+    max_fetch_bytes: int = Field(default=2 * 1024 * 1024, ge=1024, le=16 * 1024 * 1024)
+    user_agent: str = Field(default="hermes/0.1", min_length=1, max_length=200)
+    search_provider: Literal["none", "duckduckgo"] = "duckduckgo"
+    search_endpoint: str = Field(default="https://html.duckduckgo.com/html/", min_length=8, max_length=500)
+
+class TerminalConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    backend: Literal["local", "ssh", "docker"] = "local"
+    ssh_target: str | None = None            # user@host; required when backend="ssh"
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    ssh_options: tuple[str, ...] = ()        # extra -o options, passed verbatim
+    docker_image: str | None = None          # required when backend="docker"
+
+    @model_validator(mode="after")
+    def _backend_complete(self) -> TerminalConfig: ...   # ssh needs a target, docker an image
+
+class SkillConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    dir: Path = Path("skills")               # relative to the project root; sandbox-checked
+    max_skill_bytes: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
+
+class ToolConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    max_output_bytes: int = Field(default=64 * 1024, ge=256)
+    search_backend: Literal["auto", "rg", "python"] = "auto"
+    shell: Literal["auto", "powershell", "pwsh", "bash"] = "auto"
+    web: WebConfig = Field(default_factory=WebConfig)
+    terminal: TerminalConfig = Field(default_factory=TerminalConfig)
+    skills: SkillConfig = Field(default_factory=SkillConfig)
 ```
 
 `extra="forbid"` on every config model: a typo in `config.yaml` must fail at load with the field
@@ -1527,6 +1577,18 @@ is described in §6.2 rather than in the table.
 | 16 | `cronjob_manage` | full | M7 | scheduler | `destructive` | Confirmed to exist in Hermes. Scheduler loop is the prerequisite, so late. |
 | 17 | MCP dynamic bridge | full | M6 | proxied | `destructive` | See §6.2. |
 
+Row 13 is gated twice. `tools.web.search_provider: none` makes the tool report `unavailable`, and a
+`tier: local` profile never sees it in the request at all (`LOCAL_TIER_TOOLS` in
+`tools/resolver.py`), because a search needs the network while a fetch is an explicit, approval-gated
+act. `web_fetch` survives both gates; it is the tool that must work when the model has one network
+call to spend.
+
+Row 15 is the prompt-extension mechanism, and it is deliberately a *reader*. A skill is
+`<skills.dir>/<name>/SKILL.md` (default `skills/<name>/SKILL.md` under the project root), optionally
+prefixed by YAML frontmatter with a `description`. `skill(action="list")` returns `name — description`
+for discovery; `skill(action="load", name=...)` returns the body. Nothing executes and nothing is
+installed: a skill is project content, reviewed like a file, and the sandbox checks the read path.
+
 ### 6.2 Build row 17 — the dynamic MCP bridge
 
 Three endpoints (`tool_search`, `tool_describe`, `tool_call`) share one triage row and one trust
@@ -1619,6 +1681,7 @@ class ToolErrorCode(StrEnum):
     TOOL_CRASHED = "tool_crashed"
     OUTPUT_TOO_LARGE = "output_too_large"
     NOT_INTERACTIVE = "not_interactive"
+    INCOMPLETE = "incomplete"         # a nested run stopped before finishing (delegate, M5)
 
 @dataclass(frozen=True, slots=True)
 class ToolRequires:
@@ -1831,6 +1894,19 @@ requires:
 description: "Git helpers layered over terminal."
 ```
 
+MCP servers reuse the plugin allowlist and `--no-plugins`: an MCP server is untrusted code producing
+tool calls, so it is never started unless its `name` appears in `plugins.allow`.
+
+```python
+# config/models.py
+class McpServerConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    name: str                  # ^[a-z][a-z0-9_]{1,40}$; matched against plugins.allow
+    command: str               # argv[0], spawned without a shell
+    args: tuple[str, ...] = ()
+    timeout_s: float = 30.0    # 0 < t <= 600, per JSON-RPC call
+```
+
 ### 7.6 Schema generation
 
 ```python
@@ -1864,6 +1940,8 @@ class ToolContext:
     state: MutableMapping[str, object] = field(default_factory=dict)   # per-session, per-tool
     clarify: ClarifyFn | None = None      # asks the surface a question; None when non-interactive
     progress: ProgressFn | None = None    # for TOOL_PROGRESS; must not block
+    recall: SessionRecall | None = None   # session_search (M3)
+    delegate: DelegateFn | None = None    # delegate; None is what makes depth 1 structural (M5)
 
     def resolve_path(self, raw: str, *, mode: Mode = "read") -> Result[Path, ToolFailure]:
         """The only sanctioned way for a tool to turn a string into a Path."""
@@ -1973,7 +2051,7 @@ has no module decision hanging on it.
 | Verified behaviour | Module that implements it |
 |---|---|
 | Session lineage on compression (a compressed session points at its parent) | `SessionMeta.parent_session_id` in `session/store.py`, `context/compact.py` (§10.4) |
-| `write_file` is baseline, not optional | `tools/baseline.py` |
+| `write_file` exists; here it is in the `coding` preset, not baseline (§6.1 row 2) | `tools/builtin/write_file.py` |
 | Import-time tool self-registration | `tools/registry.py` |
 | Prompt tiers `stable → context → volatile` | `context/prompt.py`, §A0.3 |
 | Clarify has different outcomes per surface (buttons vs free text vs none) | `surfaces/base.py` (`ClarifyRequest`), §9.5 |
@@ -2127,6 +2205,9 @@ and returns a code from §5.7. No command calls a model except `chat`.
 | `hermes doctor` | environment table; amber is informational, red fails the command |
 | `hermes tools` | catalogue with approval kind; `--schema NAME` prints the exact schema the model sees |
 | `hermes init` | writes `DEFAULT_CONFIG_YAML`; refuses to overwrite without `--force` |
+| `hermes sessions list` | newest sessions with message and event counts |
+| `hermes sessions show` | metadata plus the message transcript |
+| `hermes sessions replay` | events as JSONL (default) or through the CLI renderer |
 
 ### 9.5 Clarify and approval per surface
 
@@ -2231,9 +2312,12 @@ inspected, and `parent_session_id` gives the lineage the docs describe. Mutation
 reference approach) loses the ability to answer "what did the model actually see?".
 
 Sequence: choose oldest turns that are *whole* (assistant + its tool results together) → summarize →
-write `child_session_id` on the parent row → prepend a single `role=system` summary message to the
-parent's working set → emit `CONTEXT_COMPACTED`. If the pair cannot be split cleanly, keep the whole
-turn and compact fewer turns; never split.
+write the removed messages to the child session → append a single `role=system` summary message →
+re-append the kept tail → move the compaction marker past the originals → emit `CONTEXT_COMPACTED`.
+The store is append-only, so "prepend" is implemented as append-summary-then-kept-copies; the
+marker is what makes the working set `[summary, *kept]`. If the preferred tail does not fit the
+budget, keep fewer whole turns; never split, and never keep zero turns. If the pair cannot be split
+cleanly, keep the whole turn and compact fewer turns.
 
 ### 10.5 Prompt budget assertions
 
@@ -2471,34 +2555,266 @@ composition root and the real SQLite store; only the model is scripted.
 `web_search`, parallel tool calls behind the concurrency-safety rule, `HFTokenizerCounter` optional
 extra.
 
+**Ships:** two network tools (`web_fetch`, `web_search`), the compaction strategy plus its loop
+integration, tier-aware tool resolution, `WebConfig`, and the `tokenizer: hf` counter.
+
+**Decisions made while building it:**
+
+1. **`web_fetch` uses the stdlib, not an HTTP client.** `urllib.request` inside
+   `asyncio.to_thread`, GET only, no redirect to a different scheme, `WebConfig.fetch_timeout_s`
+   and `max_fetch_bytes` enforced. Any HTTP status is a *successful* fetch (the body is the
+   answer); only transport failure is a tool failure. That keeps a 404 explaining itself instead of
+   becoming an opaque error the model retries.
+2. **HTML becomes text with `html.parser`.** No JS, no readability heuristic, no third-party parser:
+   `script`/`style` are dropped, block elements become newlines, entities are resolved. Good enough
+   for docs pages, and it cannot execute anything.
+3. **`web_search` is provider-configurable and tier-gated.** `tools.web.search_provider: none`
+   answers `unavailable`; `duckduckgo` scrapes the HTML endpoint from `search_endpoint`. A
+   `tier: local` profile never receives the schema (`LOCAL_TIER_TOOLS`), because search presumes
+   network access that local-only deployments do not have. `web_fetch` is not gated.
+4. **A compaction unit is an assistant step plus its tool results, not a user turn.** The reference
+   split only at user messages, so a long tool loop had no whole unit to remove. `_split_turns`
+   breaks at both user and assistant-start messages (the assistant message and the `tool` results
+   that follow it are one unit), which is exactly what keeps tool-call pairing intact (§10.4).
+5. **Compaction is append-only and repeatable.** The summary is appended, the kept messages are
+   re-appended, then the marker moves past the originals. A session may therefore compact more than
+   once; `ContextOverflow(action="compact")` is emitted only when a turn needed compaction and none
+   happened, which is the signal that something is wrong rather than the normal path.
+6. **System messages are a removable prefix; the newest user message is never summarized.** Kept
+   tail shrinks to fit the budget, down to zero recent steps, before the plan gives up.
+7. **`HFTokenizerCounter` is opt-in and offline.** `tokenizer: hf` requires `hf_model` and loads
+   with `local_files_only=True`; `transformers>=4.40,<5` lives in the optional `hf` extra. The
+   heuristic counter remains the default, so no install grows by default.
+8. **Parallel calls are opt-in by declaration.** `_parallel_eligible` requires every call in the
+   batch to be `concurrency_safe`; results are emitted in request order regardless of completion
+   order, so the transcript is deterministic. `web_fetch` qualifies; `terminal` does not.
+
 **Done when:** the §10 matrix passes; a 60-turn session compacts once and finishes; no unpaired tool
 messages in any snapshot; prompt tier budgets hold at 8k.
+
+**Acceptance:** `tests/integration/test_m4_acceptance.py` drives a 60-turn tool loop at an 8k window
+through the real loop and asserts that compaction fired, the session finished, and every tool call
+kept its result; `tests/integration/test_scaling.py` covers the §10 matrix; `test_live_web.py`
+(`-m live`) makes one real fetch of `https://example.com/`.
 
 ### M5 — Delegation, skills, remote terminals
 
 **Build:** `delegate` (depth 1), `skill`, `ssh.py` backend, `docker.py` backend behind capability
 probe, `tools/terminal` backend selection from config.
 
+**Ships:** one delegation type module (`core/delegation.py`) plus the `delegate` tool, the `skill`
+tool with a directory convention, a shared remote-backend implementation, and one backend factory
+used by both `terminal` and `process_manage`.
+
+**Decisions made while building it:**
+
+1. **Delegation is a callback, not an import.** `tools/` may not import `agent/`, so
+   `core/delegation.py` declares `DelegationRequest`, `DelegationOutcome` and `DelegateFn`;
+   `ToolContext.delegate` carries the function and `main.py` supplies it. This is the same shape as
+   `clarify` and `recall`.
+2. **Depth 1 is structural, not a flag.** The child loop is constructed with `delegate=None`, so a
+   delegate has no `delegate` tool to call. That is Q5's recommendation enforced by construction
+   rather than by a counter someone can forget to decrement.
+3. **A delegate is read-only.** The child loop always resolves the `readonly` preset regardless of
+   the parent's preset, and its approval policy is `deny`; a destructive call is never presented
+   because the tool is not in the child's schema. `clarify` has no handler, so the child returns the
+   documented unanswered outcome instead of blocking the parent.
+4. **The child is a real session.** It is recorded with `parent_session_id`, so
+   `hermes sessions list` shows `parent: ...` and `replay` works on the child. The parent's tool
+   result carries the child's id, which is what makes "what did the delegate actually see?"
+   answerable.
+5. **The child gets its own iteration cap, not a shared token budget.** `max_iterations` is an
+   argument (default 12, max 30) and the child's `Budget` uses it. Q5 names the missing global
+   budget; depth 1 is what keeps that gap bounded.
+6. **The summary is the child's last completed assistant text**, capped at 4 000 characters. If the
+   child stops for a non-success reason, the tool returns a failure naming the stop reason instead of
+   pretending a partial exploration is an answer.
+7. **A skill is project content, not an install.** `skills/<name>/SKILL.md`, optional YAML
+   frontmatter with `description`; `list` renders `name — description`, `load` returns the body with
+   frontmatter stripped. A malformed frontmatter is a normal failure naming the file, and a missing
+   skill failure lists what exists.
+8. **`skill` is never approval-gated because it only reads.** The sandbox still checks the path, so
+   a `skills.dir` that escapes the project is refused like any other read.
+9. **Backend selection is one factory.** `tools/terminal/factory.py` builds the configured backend;
+   `terminal` and `process_manage` both call it, so they cannot disagree about which host a command
+   runs on. `TerminalConfig` refuses `ssh` without `ssh_target` and `docker` without `docker_image`
+   at load time.
+10. **SSH and Docker share `RemoteTerminalBackend`; local keeps its own wrapper.** The local backend's
+    argv, BOM, `$LASTEXITCODE` and `taskkill /T` are pinned by the 16-case matrix; remote backends
+    share one process lifecycle instead. SSH runs with `BatchMode=yes`, an explicit port, and a
+    `cd <absolute remote cwd> && <command>` prefix, and its background sessions are local `ssh`
+    processes whose kill closes the channel. Docker runs `--rm -i --network none` with the host cwd
+    mounted at `/workspace`.
+11. **An absent binary is `unavailable`, not a crash.** With Docker missing (this machine), the
+    `terminal` tool reports `docker not found` and `process_manage` reports the same reason; the
+    tests skip rather than fail.
+12. **Availability is a default-backend probe; the factory is authoritative.** The catalog is built
+    before a tool can see config, so `Tool.availability` can only answer "is the platform shell
+    present?". A configured `ssh`/`docker` client that is missing is therefore reported at run time
+    by the factory (one shared failure for both tools), and `hermes doctor` asks the factory's
+    question instead of the shell question so the two cannot disagree.
+13. **The resolved tool set is enforced at execution time, not only in the schema.** `AgentLoop`
+    refuses a catalogued-but-not-enabled call with `UNAVAILABLE` ("… is not enabled for this preset"),
+    skips approval for it, and never batches it in parallel. Without that gate, "the child cannot
+    write" would be a statement about a schema the model could simply ignore.
+
 **Done when:** a delegate explores a repo read-only and returns a summary within its own iteration
-cap; SSH backend passes the same 16-case matrix against a localhost target; Docker tests skip
-cleanly when Docker is absent.
+cap; the SSH backend passes the backend-contract cases (exit code, non-zero exit, timeout,
+background session, truncation, cwd) against a localhost target — the §11.5 wrapper cases stay
+local-only because they are about `.ps1`, `$LASTEXITCODE` and `taskkill`; Docker tests skip cleanly
+when Docker is absent.
+
+**Acceptance:** `tests/integration/test_m5_acceptance.py` drives a scripted parent whose `delegate`
+call must fail to write and must return a summary; `tests/integration/test_ssh_terminal.py` runs the
+matrix against `localhost` when an SSH daemon is reachable and skips otherwise;
+`tests/unit/test_terminal_factory.py` pins the ssh and docker argv with a fake `which`, and
+`tests/unit/test_remote_backend.py` exercises the shared lifecycle without either daemon.
 
 ### M6 — Surfaces and plugins
 
 **Build:** `ApiServerSurface` (HTTP + WS), `TelegramGateway`, `DiscordGateway`, `SlackGateway` (in
 that order), `extensions/{loader,manifest}.py`, `PluginPolicy` wiring, MCP dynamic bridge.
 
+**Ships:** the §9.2 surface contract with a second implementation behind it, one harness that both
+the CLI and the server build from, three gateways over a client protocol so their translation is
+testable without a network, a manifest-driven plugin loader, and the three dynamic MCP tools.
+
+**Decisions made while building it:**
+
+1. **The surface ABC grows to §9.2 instead of growing a parallel HTTP type.** M1 shipped `render`,
+   `approve` and `ask`; M6 adds `capabilities`, `start`, `events`, `request_clarify`,
+   `request_approval` and `close`. `approve`/`ask` remain as thin adapters, so the loop's
+   `ApprovalHandler`/`ClarifyHandler` signatures and the `clarify` tool do not change.
+2. **Rendering stays synchronous; HTTP buffers.** `ApiServerSurface.render` serializes and appends
+   to bounded per-connection queues with `put_nowait`. A slow client cannot block the model stream.
+   The durable `EventLog` remains the replay source, so a queue overflow costs live frames, never
+   the session's record. A connection that overflows is closed with code 1013 rather than silently
+   dropping an arbitrary middle frame.
+3. **One harness, one loop per session.** `build` becomes a thin wrapper over `build_harness` +
+   `Harness.new_runtime(surface, session_id)`. The transport, catalog, resolver, stores and sandbox
+   are opened once; `AgentLoop` is per session because clarify/approval routing and
+   `approved_always` are loop state. The CLI and `hermes serve` call the same two functions, so
+   there is no second wiring path (Rule 7, §9.3).
+4. **`hermes serve` is localhost-only and unauthenticated by default.** It binds `127.0.0.1:8765`;
+   a non-loopback bind requires `--host` and is the operator's trust decision, the same kind as the
+   plugin allowlist. There is no CORS and no cookie auth: the process is the boundary.
+5. **Clarify is a surface frame, not a new `AgentEvent`.** A clarify is a tool call in progress, not
+   a fact about the session; adding a request/response pair to the event stream would force the CLI
+   to render a question it already asks synchronously. HTTP therefore sends
+   `{"frame": "clarify", "id": ..., "question": ..., "options": [...]}` on the WS and accepts
+   `POST /sessions/{id}/answers`. If the session closes or the client disconnects, the pending
+   question resolves to `NO_ANSWER` with source `http`, which is the documented outcome for a
+   surface that could ask but did not receive an answer.
+6. **Approvals reuse the event they already have.** `ApprovalRequested` is in the event stream, so
+   the client answers `POST /sessions/{id}/approvals/{call_id}` with one of the four outcomes. A
+   disconnected client is a denial, never a default yes. The loop yields `ApprovalRequested`
+   *before* it awaits the approval handler; a push surface learns a question is pending only from
+   that event, so awaiting first would deadlock the surface that has to answer. `_approve` is an
+   async generator for that reason, and `ToolDenied` is the signal that the call was refused.
+7. **Gateways are adapters over a `GatewayClient` protocol.** Telegram, Discord and Slack each
+   translate their native update into `Inbound` and their `send` into the client's call; the
+   gateway itself never imports a vendor SDK. Clients use pinned stdlib HTTP (`urllib` in a worker
+   thread) and polling, so a gateway is one process with no webhook listener and no new dependency.
+   The round-trip test drives a fake client, not the network.
+8. **A gateway answers a clarify from the next message in the same channel.** The pending question
+   carries the channel and its id; the next user message is the answer, and an explicit `/skip`
+   resolves it unanswered. An approval becomes a reply with `y`, `a` or `n`, mapped onto the four
+   outcomes; an unrelated message while an approval is pending re-prompts once.
+9. **Plugin trust is exactly Q2.** `plugins.allow` is an exact-match allowlist of manifest names;
+   `plugins.dirs` is scanned for `plugin.yaml`; `--no-plugins` wins over both. A plugin's tools are
+   imported in-process and enter the catalog with `source="plugin"`. A manifest error or import
+   error is a catalog problem shown by `doctor`, never a crash, and a plugin tool cannot shadow a
+   builtin name.
+10. **`doctor` prints plugin paths and spec fingerprints.** That is the honest form of "untrusted
+    code": the operator can see exactly which file was loaded and compare it to what they reviewed.
+11. **MCP is three tools, not N tools.** `tool_search`, `tool_describe` and `tool_call` proxy one
+    stdio JSON-RPC server set configured under `mcp.servers`. Dynamic tools never enter the
+    request's `tools` field (§6.2); they exist only behind `tool_call`. The same allowlist and
+    `--no-plugins` gate applies to a server, because a server is untrusted code producing tool
+    calls. With no servers configured, the three tools report `unavailable` and say so. `tool_search`
+    and `tool_describe` are read-only (`never`); `tool_call` is `destructive`, because it runs an
+    external server's code on the model's behalf.
+
 **Done when:** the same session is driveable from CLI and HTTP with identical event sequences;
 a gateway round-trip answers a clarify; an allowlisted plugin's tool appears and an unlisted one
-does not; `--no-plugins` removes both.
+does not; `--no-plugins` removes both; and an MCP server's tool is discoverable and callable without
+appearing in the request schema.
+
+**Acceptance:** `tests/integration/test_m6_acceptance.py` records one scripted session through the
+CLI surface and through the HTTP surface and compares the event sequences; it drives a fake gateway
+client through a `clarify` call and asserts the answer reached the model; and it loads a temporary
+plugin directory where one manifest is allowlisted and one is not, then repeats with
+`--no-plugins`. `tests/unit/test_http_surface.py` covers the REST/WS protocol and disconnect
+outcomes, `tests/unit/test_gateways.py` the three translations, `tests/unit/test_plugin_loader.py`
+the manifest and allowlist rules, and `tests/unit/test_mcp_bridge.py` the JSON-RPC proxy against a
+scripted server.
 
 ### M7 — Code execution and scheduling
 
 **Build:** `execute_code` behind `SubprocessPolicy`/`DockerPolicy` (no network, read-only root,
 tmpfs workdir), `cronjob_manage` + a single-process scheduler.
 
+**Decisions made while building `execute_code`:**
+
+1. **The policy is the plugin point, not the tool.** `tools/code/policy.py` defines
+   `CodePolicy.run(CodeRequest) -> CodeResult`; the tool resolves `cwd`, builds the policy lazily
+   into `ToolContext.state`, and renders the result. `AgentLoop.close()` closes any policy it finds
+   there, so a session cannot leak a Docker client or a temp tree.
+2. **Docker is the default and the only real boundary.** `DockerPolicy` runs
+   `docker run --rm --network none --read-only --tmpfs /tmp …` with the program mounted read-only at
+   `/code` and the requested project subtree read-only at `/workspace`; `/tmp` is the writable
+   workdir. The image defaults to `python:3.12-slim` under `tools.code.docker_image`.
+3. **`subprocess` is an explicit opt-in, never a fallback.** It runs
+   `python -I -B guard.py main.py <root> <allowed>`; the audit hook refuses opens outside the root
+   (except read-only stdlib/venv paths), socket events, process spawns, and native-extension loads.
+   Native code can bypass an audit hook, so the config comment and `hermes doctor` both say it is
+   defence in depth, not a sandbox.
+4. **A non-zero exit and a timeout are normal results.** They are `ToolOutput.success`, exactly as
+   with `terminal`; the model needs the traceback, the exit code, and `timed_out: true`.
+5. **`execute_code` stays out of every preset.** Per Q6, it becomes a preset member only after the
+   traversal matrix is green on both Linux and Windows. Operators can still name it explicitly.
+6. **A missing Docker client is an `unavailable` failure naming the binary.** `build_code_policy`
+   returns `Result`; it never silently degrades from Docker to subprocess.
+
+**Decisions made while building `cronjob_manage` and the scheduler:**
+
+7. **The tool writes a record; it never sleeps.** `cronjob_manage` supports `create`, `list`,
+   `delete`, `pause`, `resume`, and `receipts`. Schedules are `every:<n><s|m|h|d>` or five-field
+   cron (`*`, lists, ranges, `/step`; Sunday is 0 or 7) with the usual `@hourly`/`@daily` aliases.
+   A bad expression is an `invalid_arguments` failure, so the model gets a correction it can act on.
+8. **Jobs and receipts are durable and session-scoped.** `cron_jobs` and `cron_receipts` live in the
+   session database; `list` shows only the creating session's jobs and another session's id answers
+   `not_found`, never leaking the name. Deleting a job deletes its receipts, and receipts are pruned
+   to 64 per job.
+9. **The scheduler records the receipt before it fires.** `agent/scheduler.py` is one process-wide
+   loop; a tick writes the receipt, calls the fire callback, records the outcome, then advances
+   `next_run_at`. A crash therefore leaves a receipt with no `finished_at` — the difference between
+   "never started" and "started and died" is on disk, not inferred.
+10. **A fire error is data, not a stopped scheduler.** The error is stored on the receipt, the
+    schedule still advances, and the next job runs. A malformed stored schedule disables the job
+    rather than re-firing it forever.
+11. **`hermes serve` owns the scheduler.** The CLI run does not start a background loop; `serve`
+    creates the `Scheduler` task and cancels it with the hub on shutdown. A fired job runs its
+    prompt in a fresh child session parented to the creating session, with `NullSurface`, so an
+    approval request while nobody is watching is denied rather than auto-approved.
+12. **`cronjob_manage` ships in `coding_plus` and `full`, not the smaller presets.** Creating a
+    schedule is useful to a coding agent; it is not baseline, and the scheduler only exists under
+    `serve`. `execute_code` remains outside every preset (decision 5).
+
 **Done when:** `execute_code` cannot read outside its root (tested with a traversal matrix) and
 cannot reach the network (tested with a socket guard); a cron job fires once and records a receipt.
+
+**Acceptance:** `tests/unit/test_execute_code.py` pins the spec, the adapter's normal-result
+handling, the factory's `Result` outcomes, the Docker argv flags, and a real subprocess traversal
+matrix (absolute and `..` reads, an outside write, a socket lookup, and a process spawn) plus the
+timeout kill. Docker-backed execution tests are `skipif` because Docker is absent on this machine.
+`tests/unit/test_cron.py` covers the schedule grammar (intervals, steps, ranges, Sunday 7, aliases,
+and eight rejected forms), the SQLite round-trip and cascade delete, a due job firing exactly once
+with a receipt and advanced deadline, a fire error recorded while the schedule advances, and every
+tool action including cross-session `not_found`. `tests/integration/test_m7_acceptance.py` drives
+the same claim through the composition root: `cronjob_manage` creates a job, `Scheduler.tick` calls
+the real `fire_cron_job`, and the resulting child session is parented to its creator, contains the
+prompt, and has a finished receipt whose second tick does nothing.
 
 ### 12.1 Not in any milestone
 

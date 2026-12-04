@@ -40,6 +40,7 @@ from hermes.core.events import (
     TurnStarted,
     Usage,
 )
+from hermes.surfaces.cli.console import make_console
 from hermes.surfaces.cli.surface import CliSurface, event_line
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -177,6 +178,19 @@ def test_failed_parse_is_shown_next_to_the_call() -> None:
     line = event_line(event(payload))
     assert line is not None
     assert "invalid json" in line
+
+
+def test_unencodable_model_output_is_replaced_not_raised() -> None:
+    """A tool result may contain any Unicode; the console must not end the turn with a traceback."""
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    surface = CliSurface(make_console(stream), interactive=False)
+
+    surface.render(event(TextDelta.create(text="emoji \U0001f600", index=0)))
+    stream.flush()
+
+    written = stream.buffer.getvalue().decode("cp1252")
+    assert "emoji" in written
+    assert "\U0001f600" not in written
 
 
 def test_surface_writes_text_deltas_without_a_newline() -> None:

@@ -15,6 +15,7 @@ TURN = "trn"
 EVENT = "evt"
 CALL = "cal"
 RECEIPT = "rcp"
+CRON = "crn"
 
 
 def _new(prefix: str) -> str:
@@ -40,3 +41,7 @@ def new_call_id() -> str:
 
 def new_receipt_id() -> str:
     return _new(RECEIPT)
+
+
+def new_cron_id() -> str:
+    return _new(CRON)

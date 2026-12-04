@@ -24,6 +24,9 @@ Defined here, not in `llm/limits.py`: the resolver is a tool-layer pure function
 forbids `tools/` from importing `llm/` (PLAN.md §1.1).
 """
 
+LOCAL_TIER_TOOLS: frozenset[str] = frozenset({"web_search"})
+"""Tools a `tier: local` profile never receives (PLAN.md §6.1 row 13)."""
+
 TOOL_CAPS: tuple[tuple[int, int], ...] = (
     (8_192, 6),
     (16_384, 10),
@@ -79,9 +82,13 @@ class ToolsetResolver:
         context_tokens: int,
         required: Sequence[str] = (),
     ) -> Resolution:
-        del profile  # reserved: tier-specific policy lands with local-model tuning (Q1)
         budget = max(0, int(context_tokens * self._share))
         requested = set(PRESETS[preset]) | BASELINE | set(required)
+        # A local profile keeps web_fetch (the app does the request) but loses web_search: the
+        # provider is a hosted service the model cannot reach, so its schema is pure budget cost
+        # (PLAN.md §6.1 row 13).
+        if profile.tier == "local":
+            requested -= LOCAL_TIER_TOOLS
 
         names: set[str] = set()
         missing: list[str] = []

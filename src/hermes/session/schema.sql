@@ -14,7 +14,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     model             TEXT NOT NULL,
     cwd               TEXT NOT NULL,
     created_at        TEXT NOT NULL,
-    parent_session_id TEXT
+    parent_session_id TEXT,
+    -- Compaction marker: messages with `id` at or below it are represented by the summary message
+    -- appended at compaction time. The rows stay on disk; only the working set skips them (§10.4).
+    compacted_upto    INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -47,6 +50,34 @@ CREATE TABLE IF NOT EXISTS process_receipts (
 );
 
 CREATE INDEX IF NOT EXISTS receipts_by_started_at ON process_receipts(started_at);
+
+-- M7 scheduled jobs. `next_run_at` is the scheduler's only query key; receipts are pruned per job.
+CREATE TABLE IF NOT EXISTS cron_jobs (
+    job_id          TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    schedule        TEXT NOT NULL,
+    prompt          TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    next_run_at     TEXT NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    last_run_at     TEXT,
+    last_receipt_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS cron_jobs_by_next_run ON cron_jobs(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS cron_receipts (
+    receipt_id       TEXT PRIMARY KEY,
+    job_id           TEXT NOT NULL,
+    session_id       TEXT NOT NULL,
+    fired_at         TEXT NOT NULL,
+    finished_at      TEXT,
+    child_session_id TEXT,
+    error            TEXT
+);
+
+CREATE INDEX IF NOT EXISTS cron_receipts_by_job ON cron_receipts(job_id, fired_at);
 
 -- Used only when the interpreter's SQLite has no FTS5 (see `search.sql`). Keeping it in the base
 -- schema means `session_search` has one storage contract with two backends, and `_open()` never has

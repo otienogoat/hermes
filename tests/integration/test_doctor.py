@@ -7,15 +7,17 @@ presence, DB writability, tokenizer, preset, plugin paths.
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from rich.console import Console
 
 from hermes.config.defaults import DEFAULT_CONFIG_YAML
-from hermes.main import _database_status, main
+from hermes.main import _database_status, _doctor, main
 
 
 def write_config(tmp_path: Path) -> Path:
@@ -76,6 +78,54 @@ def test_doctor_runs_offline_with_the_fake_profile(tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     assert "fake" in result.output
+
+
+def test_doctor_renders_on_a_legacy_code_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A redirected console is cp1252, not UTF-8; one arrow in a cell must not become a crash.
+
+    This reproduces the real Windows failure mode: rich's legacy renderer writes the table to the
+    process stream, and an unencodable character escapes as `UnicodeEncodeError` after the checks
+    have already succeeded. Doctor text is ASCII for exactly this reason (AGENTS.md §3).
+    """
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    monkeypatch.setattr(
+        "hermes.main.make_console",
+        lambda: Console(file=stream, legacy_windows=True, color_system=None),
+    )
+
+    code = _doctor(write_config(tmp_path), "fake", tmp_path)
+    stream.flush()
+
+    assert code == 0
+    assert "hermes doctor" in stream.buffer.getvalue().decode("cp1252")
+
+
+def test_doctor_reports_a_missing_configured_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`tools.terminal` is what doctor checks, not the shell the default backend would use."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        DEFAULT_CONFIG_YAML
+        + "\ntools:\n  terminal:\n    backend: docker\n    docker_image: alpine:3\n",
+        encoding="utf-8",
+    )
+    real_which = shutil.which
+    monkeypatch.setattr(
+        "hermes.main.shutil.which", lambda name: None if name == "docker" else real_which(name)
+    )
+
+    result = CliRunner().invoke(
+        main,
+        ["doctor", "--config", str(config_path), "--cwd", str(tmp_path), "--profile", "fake"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "terminal" in result.output
+    assert "docker:alpine:3" in result.output
+    assert "not found" in result.output
 
 
 def test_database_status_never_creates_the_file(tmp_path: Path) -> None:

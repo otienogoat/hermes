@@ -30,20 +30,21 @@ from hermes.core.result import Err
 from hermes.core.text import truncate_bytes
 from hermes.tools.sandbox import PathPolicy
 from hermes.tools.terminal.base import (
+    CREATE_NO_WINDOW,
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_TIMEOUT_S,
+    IS_WINDOWS,
+    KILL_GRACE_S,
     TerminalBackend,
     TerminalResult,
     UnknownTerminalSession,
+    bounded_result,
     decode_output,
+    kill_process_tree,
 )
 
 TEMP_PREFIX = "hermes-"
 SCRIPT_SUFFIX = ".ps1"
-KILL_GRACE_S = 5.0
-TASKKILL_ALREADY_GONE = 128
-IS_WINDOWS = os.name == "nt"
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 WRAPPER_HEADER = """\
 $ErrorActionPreference = 'Continue'
@@ -293,28 +294,7 @@ class LocalTerminalBackend(TerminalBackend):
             return stdout, stderr, True
 
     async def _kill_tree(self, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is not None:
-            return
-        if not IS_WINDOWS:
-            process.kill()
-            return
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(process.pid),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except FileNotFoundError:
-            process.kill()
-            return
-        code = await killer.wait()
-        if code not in (0, TASKKILL_ALREADY_GONE):
-            process.kill()
+        await kill_process_tree(process)
 
     async def _drain(
         self, stream: asyncio.StreamReader | None, sink: list[bytes]
@@ -363,29 +343,24 @@ class LocalTerminalBackend(TerminalBackend):
         max_output_bytes: int,
         session_id: str | None = None,
     ) -> TerminalResult:
-        out_text = decode_output(stdout)
-        err_text = decode_output(stderr)
-        total = len(out_text.encode("utf-8")) + len(err_text.encode("utf-8"))
-        out_bounded, out_cut = truncate_bytes(out_text, max_output_bytes)
-        err_bounded, err_cut = truncate_bytes(err_text, max_output_bytes)
         duration_ms = int((self._clock.monotonic() - started) * 1000)
+        result = bounded_result(
+            stdout,
+            stderr,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            duration_ms=duration_ms,
+            max_output_bytes=max_output_bytes,
+            session_id=session_id,
+        )
         self._logger.info(
             "terminal.finished",
             exit_code=exit_code,
             timed_out=timed_out,
-            truncated=out_cut or err_cut,
+            truncated=result.truncated,
             duration_ms=duration_ms,
         )
-        return TerminalResult(
-            stdout=out_bounded,
-            stderr=err_bounded,
-            exit_code=exit_code,
-            timed_out=timed_out,
-            truncated=out_cut or err_cut,
-            output_bytes=total,
-            duration_ms=duration_ms,
-            session_id=session_id,
-        )
+        return result
 
     def _require(self, session_id: str) -> _Session:
         session = self._sessions.get(session_id)

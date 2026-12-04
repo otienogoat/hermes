@@ -1,0 +1,30 @@
+{
+  "function": {
+    "description": "Starts a child session that can only read: no writes, no terminal, no memory writes, and it cannot delegate again. Use it when answering needs many file reads whose contents you do not want in this conversation. The child's last answer is returned with its session id, so you can inspect what it saw.",
+    "name": "delegate",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "max_iterations": {
+          "default": 12,
+          "description": "Hard cap on the sub-agent's own model turns.",
+          "maximum": 30,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "task": {
+          "description": "What the sub-agent should find out, stated as a self-contained question.",
+          "maxLength": 8000,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

@@ -1,0 +1,34 @@
+{
+  "function": {
+    "description": "Runs Python source to completion and returns stdout, stderr, and exit_code as explicit markers. Use it for computation, parsing, and quick checks that would take several terminal calls. The sandbox has no network, a read-only project mount, and a writable tmpfs workdir; files written there do not persist. A non-zero exit is a normal result, not an error.",
+    "name": "execute_code",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "description": "Python source to run. It may read files under cwd, but not write them.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "cwd": {
+          "default": ".",
+          "description": "Working directory, relative to the project root; mounted at /workspace.",
+          "type": "string"
+        },
+        "timeout_s": {
+          "default": 30.0,
+          "description": "Seconds before the whole process tree is killed.",
+          "maximum": 110.0,
+          "minimum": 1.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

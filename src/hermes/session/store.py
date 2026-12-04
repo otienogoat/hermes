@@ -60,6 +60,10 @@ class SessionStore(Protocol):
     async def exists(self, session_id: str) -> bool: ...
     async def append_message(self, session_id: str, message: Message) -> None: ...
     async def messages(self, session_id: str) -> tuple[Message, ...]: ...
+    async def messages_with_positions(
+        self, session_id: str
+    ) -> tuple[tuple[int, Message], ...]: ...
+    async def set_compacted_upto(self, session_id: str, position: int) -> None: ...
 
 
 class SessionIndex(Protocol):
@@ -77,6 +81,7 @@ class EventLog(Protocol):
 class InMemorySessionStore:
     _meta: dict[str, SessionMeta] = field(default_factory=dict)
     _messages: dict[str, list[Message]] = field(default_factory=dict)
+    _compacted_upto: dict[str, int] = field(default_factory=dict)
 
     async def create(self, meta: SessionMeta) -> None:
         self._meta.setdefault(meta.session_id, meta)
@@ -92,7 +97,23 @@ class InMemorySessionStore:
         self._messages.setdefault(session_id, []).append(message)
 
     async def messages(self, session_id: str) -> tuple[Message, ...]:
-        return tuple(self._messages.get(session_id, ()))
+        marker = self._compacted_upto.get(session_id, 0)
+        return tuple(self._messages.get(session_id, ())[marker:])
+
+    async def messages_with_positions(
+        self, session_id: str
+    ) -> tuple[tuple[int, Message], ...]:
+        """Positions are 1-based list indexes, matching the row id in the SQLite store."""
+        marker = self._compacted_upto.get(session_id, 0)
+        return tuple(
+            (index + 1, message)
+            for index, message in enumerate(self._messages.get(session_id, ()))
+            if index + 1 > marker
+        )
+
+    async def set_compacted_upto(self, session_id: str, position: int) -> None:
+        current = self._compacted_upto.get(session_id, 0)
+        self._compacted_upto[session_id] = max(current, position)
 
     async def list_sessions(self, *, limit: int = 20) -> tuple[SessionSummary, ...]:
         """Newest first. `event_count` is always 0: events live in a separate `EventLog` here."""

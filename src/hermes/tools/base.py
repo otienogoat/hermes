@@ -20,12 +20,15 @@ from pydantic import BaseModel
 
 from hermes.config.models import ToolConfig
 from hermes.core.clock import Clock
+from hermes.core.delegation import DelegateFn
 from hermes.core.logging import Logger
 from hermes.core.result import Result
 from hermes.tools.sandbox import Mode, PathPolicy
 from hermes.tools.spec import Availability, ToolFailure, ToolOutput, ToolSpec
 
 if TYPE_CHECKING:
+    from hermes.core.cron import CronStore
+    from hermes.core.mcp import McpBridge
     from hermes.core.recall import SessionRecall
     from hermes.core.receipts import ReceiptStore
     from hermes.memory.store import MemoryStore
@@ -49,9 +52,12 @@ class ToolContext:
     clarify: ClarifyFn | None = None
     progress: ProgressFn | None = None
     receipts: ReceiptStore | None = None
+    cron: CronStore | None = None
     memory: MemoryStore | None = None
     memory_dir: Path | None = None
     recall: SessionRecall | None = None
+    delegate: DelegateFn | None = None
+    mcp: McpBridge | None = None
 
     def resolve_path(self, raw: str, *, mode: Mode = "read") -> Result[Path, ToolFailure]:
         """The only sanctioned way for a tool to turn a string into a path."""

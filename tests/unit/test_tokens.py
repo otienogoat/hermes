@@ -85,6 +85,12 @@ def test_build_counter_maps_declared_tokenizers() -> None:
     assert isinstance(build_counter("unknown-tokenizer"), HeuristicCounter)
 
 
+def test_hf_requires_a_model_id() -> None:
+    with pytest.raises(RuntimeError) as excinfo:
+        build_counter("hf")
+    assert "hf_model" in str(excinfo.value)
+
+
 def test_tiktoken_counter_requires_the_optional_extra() -> None:
     pytest.importorskip("tiktoken")
     counter = TiktokenCounter()

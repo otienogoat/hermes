@@ -1,0 +1,27 @@
+{
+  "function": {
+    "description": "Returns qualified names (`server/tool`) and one-line summaries for MCP tools that match the query. Follow with tool_describe to read a schema, then tool_call to run it. Dynamic tools are not in your normal tool list, so search first if unsure.",
+    "name": "tool_search",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 20,
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "default": "",
+          "description": "Substring of a name or summary.",
+          "maxLength": 200,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "strict": true
+  },
+  "type": "function"
+}

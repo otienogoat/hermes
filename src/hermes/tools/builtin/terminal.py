@@ -1,9 +1,13 @@
-"""`terminal`: run one command to completion through the local backend.
+"""`terminal`: run one command to completion through the configured backend.
 
-The backend (`tools/terminal/local.py`) owns every Windows fact — wrapper script, `-File`, tree
-kill, UTF-8 decode. This file is the tool adapter: resolve `cwd` through the sandbox, pick the
-shell from injected config, render the result with explicit markers, and never turn a non-zero exit
-into a tool failure (PLAN.md §7.8).
+The backend (`tools/terminal/`) owns every platform fact — PowerShell wrapper, `-File`, tree kill,
+UTF-8 decode, ssh argv, docker mount. This file is the tool adapter: resolve `cwd` through the
+sandbox, ask the factory which backend the operator configured, render the result with explicit
+markers, and never turn a non-zero exit into a tool failure (PLAN.md §7.8).
+
+`availability` is a *default-backend* probe: the catalog is built before config reaches a tool, so
+it can only answer "is the platform shell present?". The factory is authoritative — a configured
+`ssh` or `docker` client that is missing surfaces as an `unavailable` failure naming the binary.
 
 Approval is `destructive` and the subject is the command itself, so an operator can allow
 `git status` while still being asked about `git push`.
@@ -26,7 +30,7 @@ from hermes.tools.spec import (
     ToolOutput,
     ToolSpec,
 )
-from hermes.tools.terminal.local import LocalTerminalBackend, resolve_shell
+from hermes.tools.terminal.factory import backend_label, build_backend
 
 if TYPE_CHECKING:
     from hermes.tools.catalog import PrerequisiteProbe
@@ -99,22 +103,12 @@ class Terminal(Tool):
                 ToolFailure(ToolErrorCode.NOT_FOUND, f"working directory not found: {args.cwd}")
             )
 
-        shell = resolve_shell(ctx.config.shell)
-        if shell is None:
-            return ToolOutput.failed(
-                ToolFailure(
-                    ToolErrorCode.UNAVAILABLE,
-                    f"shell not found: {ctx.config.shell}",
-                    hint="run `hermes doctor` to see which shells are installed",
-                )
-            )
-
-        backend = LocalTerminalBackend(
-            shell=shell,
-            sandbox=ctx.sandbox,
-            clock=ctx.clock,
-            logger=ctx.logger,
+        built = build_backend(
+            ctx.config, sandbox=ctx.sandbox, clock=ctx.clock, logger=ctx.logger
         )
+        if isinstance(built, Err):
+            return ToolOutput.failed(built.error)
+        backend = built.value
         try:
             result = await backend.run(
                 args.command,
@@ -124,7 +118,7 @@ class Terminal(Tool):
             )
         except FileNotFoundError as exc:
             return ToolOutput.failed(
-                ToolFailure(ToolErrorCode.UNAVAILABLE, f"shell could not start: {exc}")
+                ToolFailure(ToolErrorCode.UNAVAILABLE, f"backend could not start: {exc}")
             )
 
         return ToolOutput.success(
@@ -134,6 +128,6 @@ class Terminal(Tool):
                 "exit_code": str(result.exit_code),
                 "duration_ms": str(result.duration_ms),
                 "timed_out": str(result.timed_out).lower(),
-                "shell": shell.name,
+                "backend": backend_label(ctx.config),
             },
         )
