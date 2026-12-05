@@ -75,7 +75,7 @@ A local-first autonomous coding agent with:
 | Plugin marketplace, signing, network install | Q2 = local allowlist only | `PluginPolicy.allow` + `--no-plugins`. `spec_version` reserved. |
 | Multi-tenant control plane | Personal agent | Single-user local DB, single composition root. |
 | Model training / fine-tuning | N/A | — |
-| `execute_code` sandbox | Needs a real sandbox first | Deferred to M7, listed as defer in §6. |
+| Host-side `execute_code` sandbox | Not a real sandbox | M7 runs it in Docker (or an explicit subprocess policy with an audit hook); no unsandboxed host execution (Q6). |
 | Windows service / tray app | Not core | CLI entry point only. |
 
 ### 0.4 Definition of "in the same spirit"
@@ -1539,10 +1539,11 @@ Consequences, already applied above:
 
 ## 6. Tool triage
 
-66 candidate tools were considered. The counts are fixed: **17 Build + 1 Defer + 12 Plugin +
-36 Skip = 66**. The counts matter because they bound the schema budget (§A0.4) and the review
-surface; they are asserted by `test_triage_counts` against a machine-readable copy of this table
-(`docs/triage.yaml`, generated later, not hand-maintained twice).
+66 candidate tools were considered. The original design split was **17 Build + 1 Defer + 12 Plugin
++ 36 Skip = 66**; M7 moved `execute_code` from Defer to Build, so the shipped totals are **18 Build +
+0 Defer + 12 Plugin + 36 Skip = 66**. The counts matter because they bound the schema budget (§A0.4)
+and the review surface; they are asserted by `test_triage_counts` against a machine-readable copy of
+this table (`docs/triage.yaml`, generated later, not hand-maintained twice).
 
 Definitions:
 
@@ -1601,11 +1602,13 @@ the correct trade at small context.
 Prerequisites: `ToolCatalog.load_dynamic()` plus the same allowlist/`no_plugins` gate as §7.5. An
 MCP server is untrusted code that produces tool calls; it gets no special trust for being a server.
 
-### 6.3 Defer (1)
+### 6.3 Defer (1 — shipped in M7)
 
 | # | Tool | Blocked on | Design already fixed |
 |---|---|---|---|
-| 18 | `execute_code` | An isolated backend. Running model-authored code on the host is not a sandbox; `RootedPathPolicy` does not stop `open("C:/Windows/win.ini")` inside Python. | M7, behind `DockerPolicy`/`SubprocessPolicy` with no network, read-only root, tmpfs workdir. Highest local-model value of any deferred tool, which is why it is deferred rather than skipped. |
+| 18 | `execute_code` | An isolated backend. Running model-authored code on the host is not a sandbox; `RootedPathPolicy` does not stop `open("C:/Windows/win.ini")` inside Python. | M7, behind `DockerPolicy`/`SubprocessPolicy` with no network, read-only root, tmpfs workdir. Highest local-model value of any deferred tool, which is why it was deferred rather than skipped. |
+
+`execute_code` shipped in M7 as designed and now joins the `coding_plus` and `full` presets (Q6).
 
 ### 6.4 Plugin (12)
 
@@ -2372,7 +2375,8 @@ Default invocation: `pytest -m "not live and not slow"`. CI runs that, plus `ruf
 `slow` is where the process-level checks live. `tests/e2e/test_serve_uvicorn.py` starts the CLI as a
 child process, binds a loopback port, and drives REST plus a real WebSocket — the uvicorn lifespan,
 socket, and transport that `TestClient` bypasses. It uses real time and loopback sockets, hence the
-marker. The Docker `execute_code` boundary is likewise `slow` and runs only where a daemon exists.
+marker. The Docker `execute_code` boundary is likewise `slow`; it runs where a Linux Docker engine
+exists and is required (not skipped) on Linux CI.
 
 ### 11.2 Fixtures
 
