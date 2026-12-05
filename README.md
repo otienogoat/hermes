@@ -124,7 +124,9 @@ child trees. See `AGENTS.md` §3 before touching anything that spawns a process.
 CI (`.github/workflows/ci.yml`) runs the same gates on Windows and Linux. The Linux job deselects
 `windows`-marked tests; it is the first half of the traversal validation PLAN.md Q6 asks for. Both
 jobs also run the `slow` matrix: a real-uvicorn `hermes serve` end-to-end test, and — on Linux, where
-a daemon exists — the Docker `execute_code` boundary.
+the Docker engine runs Linux containers — the Docker `execute_code` boundary. Windows runners have
+Docker too, but they run Windows containers, which reject the Linux flags the policy uses, so those
+tests skip there.
 
 ## License
 

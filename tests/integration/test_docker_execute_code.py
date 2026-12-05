@@ -2,10 +2,12 @@
 
 The unit suite pins the argv; this file proves the flags actually do what they claim: the project
 is readable but not writable, the rest of the host is not mounted, and the container has no
-network. It is marked `slow` because the first run may pull the image, and it skips when there is no
-reachable daemon locally (this machine has none). On Linux CI a missing daemon is a failure, not a
-skip, so a green CI run is positive evidence that the boundary executed; Windows CI skips it because
-that matrix does not provision Docker.
+network. It is marked `slow` because the first run may pull the image.
+
+`DockerPolicy` targets Linux containers (`--read-only`, `tmpfs`); Windows containers reject those
+flags, so the tests skip on `win32` whether or not a daemon is present (GitHub's Windows runners
+have one, but it runs Windows containers). Elsewhere a missing daemon is a skip locally and a
+failure on Linux CI, so a green Linux run is positive evidence that the boundary executed.
 """
 
 from __future__ import annotations
@@ -49,10 +51,13 @@ def docker_ready() -> bool:
 
 @pytest.fixture(autouse=True)
 def require_docker() -> None:
+    # DockerPolicy passes Linux-container flags (--read-only, tmpfs); Windows containers reject
+    # them, so these tests only make sense against a Linux Docker engine.
+    if sys.platform == "win32":
+        pytest.skip("DockerPolicy targets Linux containers, not Windows containers")
     if docker_ready():
         return
-    # A skipped boundary is not evidence. Linux CI must provide the daemon; Windows CI is not
-    # expected to, so it keeps skipping there rather than failing the whole matrix.
+    # A skipped boundary is not evidence. Linux CI must provide the daemon.
     if environment().get("CI") and sys.platform.startswith("linux"):
         pytest.fail("Docker is required in Linux CI, but no daemon answered")
     pytest.skip("no reachable Docker daemon")
