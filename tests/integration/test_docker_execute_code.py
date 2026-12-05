@@ -3,8 +3,9 @@
 The unit suite pins the argv; this file proves the flags actually do what they claim: the project
 is readable but not writable, the rest of the host is not mounted, and the container has no
 network. It is marked `slow` because the first run may pull the image, and it skips when there is no
-reachable daemon locally (this machine has none). With `CI` set a missing daemon is a failure, not a
-skip, so a green CI run is positive evidence that the boundary executed.
+reachable daemon locally (this machine has none). On Linux CI a missing daemon is a failure, not a
+skip, so a green CI run is positive evidence that the boundary executed; Windows CI skips it because
+that matrix does not provision Docker.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import functools
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -49,9 +51,10 @@ def docker_ready() -> bool:
 def require_docker() -> None:
     if docker_ready():
         return
-    # A skipped boundary is not evidence. Locally a missing daemon is a skip; CI must run it.
-    if environment().get("CI"):
-        pytest.fail("Docker is required in CI, but no daemon answered")
+    # A skipped boundary is not evidence. Linux CI must provide the daemon; Windows CI is not
+    # expected to, so it keeps skipping there rather than failing the whole matrix.
+    if environment().get("CI") and sys.platform.startswith("linux"):
+        pytest.fail("Docker is required in Linux CI, but no daemon answered")
     pytest.skip("no reachable Docker daemon")
 
 
