@@ -2780,9 +2780,10 @@ tmpfs workdir), `cronjob_manage` + a single-process scheduler.
    defence in depth, not a sandbox.
 4. **A non-zero exit and a timeout are normal results.** They are `ToolOutput.success`, exactly as
    with `terminal`; the model needs the traceback, the exit code, and `timed_out: true`.
-5. **`execute_code` stays out of every preset.** Per Q6, the traversal matrix is now green on both
-   Linux and Windows, so promoting it is a deliberate follow-up rather than a gate. Operators can
-   still name it explicitly.
+5. **`execute_code` ships in `coding_plus` and `full`, not the smaller presets.** Q6 closed once the
+   traversal matrix went green on both platforms; because the tool needs Docker or an explicit
+   subprocess opt-in, it stays out of the default `coding` preset. Operators can still name it
+   explicitly.
 6. **A missing Docker client is an `unavailable` failure naming the binary.** `build_code_policy`
    returns `Result`; it never silently degrades from Docker to subprocess.
 
@@ -2809,7 +2810,8 @@ tmpfs workdir), `cronjob_manage` + a single-process scheduler.
     approval request while nobody is watching is denied rather than auto-approved.
 12. **`cronjob_manage` ships in `coding_plus` and `full`, not the smaller presets.** Creating a
     schedule is useful to a coding agent; it is not baseline, and the scheduler only exists under
-    `serve`. `execute_code` remains outside every preset (decision 5).
+    `serve`. `execute_code` ships with the same two presets (decision 5); the smaller presets stay
+    without it.
 
 **Done when:** `execute_code` cannot read outside its root (tested with a traversal matrix) and
 cannot reach the network (tested with a socket guard); a cron job fires once and records a receipt.
@@ -2887,8 +2889,8 @@ boundary is proven in CI instead: the Linux job runs `tests/integration/test_doc
 against a real daemon and fails, rather than skips, when none answers; the subprocess traversal matrix
 runs in the fast suite on both Windows and Linux. Windows runners have Docker but run Windows
 containers, which reject the Linux flags (`--read-only`, `tmpfs`), so those tests skip there. CI on
-`014de98` is green on both platforms, which satisfies the gate. `execute_code` is still outside every
-preset; promoting it is a separate, explicit change (decision 5 above).
+`014de98` is green on both platforms, which satisfies the gate. `execute_code` now ships in
+`coding_plus` and `full`; the smaller presets stay without it.
 
 ### Q7 — Provider fallback *(open, low risk)*
 

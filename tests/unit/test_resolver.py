@@ -71,10 +71,17 @@ def test_minimal_preset_is_a_subset_of_coding() -> None:
     assert set(minimal.names) <= set(coding.names)
 
 
-def test_execute_code_stays_out_of_every_preset_until_q6_closes() -> None:
-    """PLAN.md Q6: code execution is opt-in until the traversal matrix is green on Linux too."""
-    for preset in ToolPreset:
-        assert "execute_code" not in PRESETS[preset], preset.value
+def test_execute_code_ships_only_in_coding_plus_and_full() -> None:
+    """Q6 is closed, but the tool needs Docker or an explicit subprocess opt-in.
+
+    The default `coding` preset therefore stays without it.
+    """
+    assert "execute_code" not in PRESETS[ToolPreset.READONLY]
+    assert "execute_code" not in PRESETS[ToolPreset.MINIMAL]
+    assert "execute_code" not in PRESETS[ToolPreset.MINIMAL_PLUS]
+    assert "execute_code" not in PRESETS[ToolPreset.CODING]
+    assert "execute_code" in PRESETS[ToolPreset.CODING_PLUS]
+    assert "execute_code" in PRESETS[ToolPreset.FULL]
 
 
 def test_cronjob_manage_ships_only_in_coding_plus_and_full() -> None:

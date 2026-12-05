@@ -97,8 +97,8 @@ tools; only the model is scripted. `--message` runs one turn and exits, without 
 
 All seven milestones are complete. What remains is hardening rather than a new milestone:
 `execute_code` runs behind a Docker policy (the default) or an explicit `subprocess` policy. Its
-traversal matrix is green on both Windows and Linux (PLAN.md Q6), but it stays out of every preset —
-promoting it is a separate, explicit decision — though operators can name it explicitly.
+traversal matrix is green on both Windows and Linux (PLAN.md Q6), and it ships in `coding_plus` and
+`full` but not the default `coding` preset; operators can still name it explicitly.
 `cronjob_manage` ships in `coding_plus` and `full`, and its
 scheduler starts with `hermes serve` — a plain `hermes chat` run does not fire jobs. Three limits are
 deliberate and documented: a delegate runs read-only at depth 1 with its own iteration cap, the

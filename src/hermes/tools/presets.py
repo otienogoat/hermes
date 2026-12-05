@@ -76,6 +76,7 @@ PRESETS: Mapping[ToolPreset, frozenset[str]] = {
             "delegate",
             "skill",
             "cronjob_manage",
+            "execute_code",
         }
     ),
     ToolPreset.FULL: frozenset(
@@ -96,6 +97,7 @@ PRESETS: Mapping[ToolPreset, frozenset[str]] = {
             "delegate",
             "skill",
             "cronjob_manage",
+            "execute_code",
             "tool_search",
             "tool_describe",
             "tool_call",
