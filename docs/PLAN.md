@@ -2882,8 +2882,10 @@ Subprocess-with-restrictions vs Docker vs a WASM runtime. Subprocess is not a sa
 (job objects help but do not stop file reads); Docker is absent on this machine. Recommendation:
 ship Docker-only in M7, and keep `execute_code` out of every preset until the traversal matrix is
 green on both Linux and Windows. The CI workflow now runs the subprocess traversal matrix on Linux
-and a real Docker-daemon boundary test (`tests/integration/test_docker_execute_code.py`); a green
-run on both is the evidence that closes this question and lets `execute_code` join a preset.
+and a real Docker-daemon boundary test (`tests/integration/test_docker_execute_code.py`); with `CI`
+set, a missing daemon is a failure rather than a skip, so a green run is positive evidence that the
+boundary executed. A green run on both platforms closes this question and lets `execute_code` join a
+preset — that membership change still needs its own commit.
 
 ### Q7 — Provider fallback *(open, low risk)*
 

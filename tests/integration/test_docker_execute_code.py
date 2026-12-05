@@ -3,7 +3,8 @@
 The unit suite pins the argv; this file proves the flags actually do what they claim: the project
 is readable but not writable, the rest of the host is not mounted, and the container has no
 network. It is marked `slow` because the first run may pull the image, and it skips when there is no
-reachable daemon (this machine has none). CI runs it explicitly on Linux.
+reachable daemon locally (this machine has none). With `CI` set a missing daemon is a failure, not a
+skip, so a green CI run is positive evidence that the boundary executed.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from hermes.config.loader import environment
 from hermes.core.clock import SystemClock
 from hermes.core.logging import NullLogger
 from hermes.tools.code.docker_policy import DockerPolicy
@@ -45,8 +47,12 @@ def docker_ready() -> bool:
 
 @pytest.fixture(autouse=True)
 def require_docker() -> None:
-    if not docker_ready():
-        pytest.skip("no reachable Docker daemon")
+    if docker_ready():
+        return
+    # A skipped boundary is not evidence. Locally a missing daemon is a skip; CI must run it.
+    if environment().get("CI"):
+        pytest.fail("Docker is required in CI, but no daemon answered")
+    pytest.skip("no reachable Docker daemon")
 
 
 @pytest.fixture

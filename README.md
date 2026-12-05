@@ -102,7 +102,8 @@ though operators can name it explicitly. `cronjob_manage` ships in `coding_plus`
 scheduler starts with `hermes serve` — a plain `hermes chat` run does not fire jobs. Three limits are
 deliberate and documented: a delegate runs read-only at depth 1 with its own iteration cap, the
 Docker backend has no daemon on this machine, so its tests skip locally while CI runs the real
-boundary on Linux, and `rg` is absent, so `search_files` runs its Python backend.
+boundary on Linux (and fails, rather than skips, if no daemon answers), and `rg` is absent, so
+`search_files` runs its Python backend.
 
 ## Development
 
