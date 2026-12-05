@@ -24,14 +24,14 @@ jobs:
           - os: windows-latest
             python: "3.11"
             markers: "not live and not slow"
-          # Linux proves the cross-platform layers and is the first half of PLAN.md Q6.
+          # Linux proves the cross-platform layers and runs the real Docker boundary (PLAN.md Q6).
           - os: ubuntu-latest
             python: "3.11"
             markers: "not live and not slow and not windows"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -88,9 +88,9 @@ jobs:
     name: wheel smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
