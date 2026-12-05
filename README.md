@@ -96,9 +96,10 @@ tools; only the model is scripted. `--message` runs one turn and exits, without 
 ## Next
 
 All seven milestones are complete. What remains is hardening rather than a new milestone:
-`execute_code` runs behind a Docker policy (the default) or an explicit `subprocess` policy and stays
-out of every preset until the traversal matrix is green on both Windows and Linux (PLAN.md Q6),
-though operators can name it explicitly. `cronjob_manage` ships in `coding_plus` and `full`, and its
+`execute_code` runs behind a Docker policy (the default) or an explicit `subprocess` policy. Its
+traversal matrix is green on both Windows and Linux (PLAN.md Q6), but it stays out of every preset —
+promoting it is a separate, explicit decision — though operators can name it explicitly.
+`cronjob_manage` ships in `coding_plus` and `full`, and its
 scheduler starts with `hermes serve` — a plain `hermes chat` run does not fire jobs. Three limits are
 deliberate and documented: a delegate runs read-only at depth 1 with its own iteration cap, the
 Docker backend has no daemon on this machine, so its tests skip locally while CI runs the real
@@ -122,7 +123,7 @@ Windows 11 is the reference platform: PowerShell 5.1, explicit UTF-8 decoding, `
 child trees. See `AGENTS.md` §3 before touching anything that spawns a process.
 
 CI (`.github/workflows/ci.yml`) runs the same gates on Windows and Linux. The Linux job deselects
-`windows`-marked tests; it is the first half of the traversal validation PLAN.md Q6 asks for. Both
+`windows`-marked tests; together the two jobs are the traversal validation PLAN.md Q6 asks for. Both
 jobs also run the `slow` matrix: a real-uvicorn `hermes serve` end-to-end test, and — on Linux, where
 the Docker engine runs Linux containers — the Docker `execute_code` boundary. Windows runners have
 Docker too, but they run Windows containers, which reject the Linux flags the policy uses, so those

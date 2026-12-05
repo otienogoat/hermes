@@ -2780,8 +2780,9 @@ tmpfs workdir), `cronjob_manage` + a single-process scheduler.
    defence in depth, not a sandbox.
 4. **A non-zero exit and a timeout are normal results.** They are `ToolOutput.success`, exactly as
    with `terminal`; the model needs the traceback, the exit code, and `timed_out: true`.
-5. **`execute_code` stays out of every preset.** Per Q6, it becomes a preset member only after the
-   traversal matrix is green on both Linux and Windows. Operators can still name it explicitly.
+5. **`execute_code` stays out of every preset.** Per Q6, the traversal matrix is now green on both
+   Linux and Windows, so promoting it is a deliberate follow-up rather than a gate. Operators can
+   still name it explicitly.
 6. **A missing Docker client is an `unavailable` failure naming the binary.** `build_code_policy`
    returns `Result`; it never silently degrades from Docker to subprocess.
 
@@ -2816,7 +2817,9 @@ cannot reach the network (tested with a socket guard); a cron job fires once and
 **Acceptance:** `tests/unit/test_execute_code.py` pins the spec, the adapter's normal-result
 handling, the factory's `Result` outcomes, the Docker argv flags, and a real subprocess traversal
 matrix (absolute and `..` reads, an outside write, a socket lookup, and a process spawn) plus the
-timeout kill. Docker-backed execution tests are `skipif` because Docker is absent on this machine.
+timeout kill. Docker-backed execution tests skip locally, where Docker is absent, and skip on Windows
+(Windows containers reject the Linux flags); Linux CI requires a real daemon, so a green run proves
+the boundary executed.
 `tests/unit/test_cron.py` covers the schedule grammar (intervals, steps, ranges, Sunday 7, aliases,
 and eight rejected forms), the SQLite round-trip and cascade delete, a due job firing exactly once
 with a receipt and advanced deadline, a fire error recorded while the schedule advances, and every
@@ -2876,17 +2879,16 @@ M5 ships depth 1 (a delegate cannot delegate). Raising it needs a global token b
 parent and all children, otherwise a delegate storm is unbounded spend. Recommendation: depth 1
 until a shared budget exists.
 
-### Q6 — `execute_code` backend *(open, medium risk)*
+### Q6 — `execute_code` backend *(closed)*
 
-Subprocess-with-restrictions vs Docker vs a WASM runtime. Subprocess is not a sandbox on Windows
-(job objects help but do not stop file reads); Docker is absent on this machine. Recommendation:
-ship Docker-only in M7, and keep `execute_code` out of every preset until the traversal matrix is
-green on both Linux and Windows. The CI workflow now runs the subprocess traversal matrix on Linux
-and a real Docker-daemon boundary test (`tests/integration/test_docker_execute_code.py`). Those tests
-use Linux-container flags, so they skip on Windows (whose runners have Docker but run Windows
-containers); on Linux CI a missing daemon is a failure rather than a skip, so a green run is positive
-evidence that the boundary executed. A green run on both platforms closes this question and lets
-`execute_code` join a preset — that membership change still needs its own commit.
+Subprocess-with-restrictions vs Docker vs a WASM runtime. Resolved: Docker is the default backend and
+subprocess is an explicit, documented non-sandbox opt-in. Docker is absent on this machine, so the
+boundary is proven in CI instead: the Linux job runs `tests/integration/test_docker_execute_code.py`
+against a real daemon and fails, rather than skips, when none answers; the subprocess traversal matrix
+runs in the fast suite on both Windows and Linux. Windows runners have Docker but run Windows
+containers, which reject the Linux flags (`--read-only`, `tmpfs`), so those tests skip there. CI on
+`014de98` is green on both platforms, which satisfies the gate. `execute_code` is still outside every
+preset; promoting it is a separate, explicit change (decision 5 above).
 
 ### Q7 — Provider fallback *(open, low risk)*
 
