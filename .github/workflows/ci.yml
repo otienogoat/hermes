@@ -51,13 +51,38 @@ jobs:
 
       # The fast suite excludes `slow`; this runs the environment-heavy checks explicitly:
       # the real-uvicorn e2e test and the Docker boundary (a real daemon exists on Linux).
+      # On failure the tail is copied to the job summary, which is readable without the log API.
       - name: Slow matrix (Windows)
         if: runner.os == 'Windows'
-        run: pytest -m slow --timeout=900
+        shell: pwsh
+        run: |
+          pytest -m slow --timeout=900 2>&1 | Tee-Object -FilePath slow-windows.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value '### Slow matrix (Windows) failed'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value '```'
+            Get-Content slow-windows.log -Tail 80 | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value '```'
+          }
+          exit $code
 
       - name: Slow matrix (Linux)
         if: runner.os == 'Linux'
-        run: pytest -m "slow and not windows" --timeout=900
+        shell: bash
+        run: |
+          set +e
+          pytest -m "slow and not windows" --timeout=900 2>&1 | tee slow-linux.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 0 ]; then
+            {
+              echo '### Slow matrix (Linux) failed'
+              echo '```'
+              tail -n 80 slow-linux.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
 
   wheel:
     name: wheel smoke
