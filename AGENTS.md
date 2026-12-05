@@ -313,6 +313,8 @@ pip install -e ".[dev]"
 # fast loop
 ruff check src tests
 mypy src
+# CI also type-checks on Linux; this catches Windows-only imports before a push
+mypy --platform linux src
 pytest -m "not live and not slow"
 
 # one live provider call (needs OPENROUTER_API_KEY in .env)
@@ -322,7 +324,7 @@ pytest -m live
 hermes doctor
 ```
 
-CI equivalent is the four lines under "fast loop". A PR that needs `-m live` to pass is a PR that
+CI equivalent is the commands under "fast loop". A PR that needs `-m live` to pass is a PR that
 touches a transport contract and must say so in its description.
 
 ---

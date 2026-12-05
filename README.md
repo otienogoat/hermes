@@ -114,6 +114,7 @@ pip install -e ".[dev]"
 pytest -m "not live and not slow"
 ruff check src tests
 mypy src
+mypy --platform linux src  # CI type-checks on Linux; catches Windows-only imports
 ```
 
 Windows 11 is the reference platform: PowerShell 5.1, explicit UTF-8 decoding, `taskkill /T` for

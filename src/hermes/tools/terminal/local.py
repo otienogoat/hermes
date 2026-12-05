@@ -45,6 +45,8 @@ from hermes.tools.terminal.base import (
 
 TEMP_PREFIX = "hermes-"
 SCRIPT_SUFFIX = ".ps1"
+UNLINK_ATTEMPTS = 20
+UNLINK_DELAY_S = 0.05
 
 WRAPPER_HEADER = """\
 $ErrorActionPreference = 'Continue'
@@ -110,7 +112,7 @@ class LocalTerminalBackend(TerminalBackend):
         try:
             stdout, stderr, timed_out = await self._communicate(process, timeout_s)
         finally:
-            _unlink(script)
+            await _unlink_when_free(script)
         return self._result(
             stdout,
             stderr,
@@ -238,7 +240,7 @@ class LocalTerminalBackend(TerminalBackend):
         try:
             process = await self._create_process(arguments, cwd=cwd, env=env)
         except OSError:
-            _unlink(script)
+            await _unlink_when_free(script)
             raise
         return process, script
 
@@ -312,7 +314,7 @@ class LocalTerminalBackend(TerminalBackend):
             return
         await asyncio.gather(*session.readers, return_exceptions=True)
         session.finished = True
-        _unlink(session.script)
+        await _unlink_when_free(session.script)
 
     def _session_result(
         self,
@@ -367,6 +369,23 @@ class LocalTerminalBackend(TerminalBackend):
         if session is None:
             raise UnknownTerminalSession(session_id)
         return session
+
+
+async def _unlink_when_free(path: Path) -> None:
+    """Remove a wrapper script, retrying past a brief Windows sharing violation.
+
+    Antivirus and the search indexer can hold a just-closed `.ps1` open for a moment, so a single
+    `unlink` fails and the wrapper leaks — the invariant `test_16` asserts. `asyncio.sleep` keeps
+    the wait off the blocking path; after the last attempt the file is left for the next cleanup.
+    """
+    for attempt in range(UNLINK_ATTEMPTS):
+        try:
+            path.unlink(missing_ok=True)  # noqa: ASYNC240  # one fast metadata syscall; retry awaits
+            return
+        except OSError:
+            if attempt == UNLINK_ATTEMPTS - 1:
+                return
+            await asyncio.sleep(UNLINK_DELAY_S)
 
 
 def _unlink(path: Path) -> None:

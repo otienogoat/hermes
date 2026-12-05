@@ -1188,12 +1188,18 @@ def _console_code_page() -> int | None:
 def _long_paths_enabled() -> bool | None:
     if os.name != "nt":
         return None
-    import winreg  # local: the module only exists on Windows
+    import winreg  # local: Windows-only module; its stub is empty on other platforms
 
+    # `vars()` keeps the Windows-only members out of mypy's platform checks: typeshed exposes
+    # them only when type-checking on Windows, and CI type-checks the same source on Linux too.
+    registry = vars(winreg)
     try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, LONG_PATHS_KEY) as key:
-            value, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
-    except OSError:
+        open_key = registry["OpenKey"]
+        machine = registry["HKEY_LOCAL_MACHINE"]
+        query = registry["QueryValueEx"]
+        with open_key(machine, LONG_PATHS_KEY) as key:
+            value, _ = query(key, "LongPathsEnabled")
+    except (KeyError, OSError):
         return None
     return bool(value)
 
